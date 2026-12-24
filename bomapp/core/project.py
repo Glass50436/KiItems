@@ -6,6 +6,8 @@
 {
   "schema": "kicad-bom-project/7",
   "saved": "2026-11-30T18:30:00",
+  "readme": ["これは KiItems ..."],                   # AI 向けの読み方(core/overview.py。読み込まない)
+  "overview": {"部品": [{"名前": "1k", ...}]},        # 部品と発注情報をまとめた一覧(同じく読み込まない)
   "sources": [                                        # 回路図PDF(基板)ごとに、読んだ部品
     {"name": "main基板", "pdf": "H:\\...\\main基板回路図PDF.pdf",
      "parts": [{"reference": "R1", "value": "1k", "footprint": "Resistor_SMD:R_0805_2012Metric",
@@ -35,6 +37,7 @@
 /5 → /6: 回路図PDFを複数持てるようにする("sources")。/5 までの "parts" と "source_pdf" は、
          1枚だけの "sources" として読む。
 /6 → /7: "rows" に在庫の数("stock"。手で入力する数、null は未入力)を入れる。
+"readme" と "overview"(1.2.0)は、ほかの項目から作った写しで、読み込まない。1.1.0 でも開けるよう、番号は上げていない。
 
 回路図PDFが2枚以上あるときは、すべての部品のリファレンスを「基板名:R1」の形にする
 (別々の基板に同じ R1 があっても区別できるように。1枚だけのときは R1 のまま。ユーザーの要望)。
@@ -55,9 +58,10 @@ from pathlib import Path
 
 import copy
 
-from .grouping import group_parts, BOARD_SEP
+from .grouping import group_parts, size_from_footprint, BOARD_SEP
 from .manual_parts import ManualPart, REF_PREFIX, manual_lines
 from .models import BomLine, OrderInfo, Part
+from .overview import README, build_overview
 from .partsdb import PartsDB
 from .pdf_extract import extract_parts_from_pdf, is_bom_target
 
@@ -79,10 +83,14 @@ class PdfDiff:
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)  # 値かフットプリントが変わった
+    # 下の3つは replace_source が入れる(発注情報か非表示の印があった部品だけ)
+    moved: list[tuple[str, str]] = field(default_factory=list)  # 番号が変わった: (前, 今)。発注情報を引き継いだ
+    cleared: list[str] = field(default_factory=list)  # 同じ番号で別の部品になった: 発注情報を消した
+    check: list[str] = field(default_factory=list)  # 発注情報が合っているか、確かめてほしい部品
 
     @property
     def is_empty(self) -> bool:
-        return not (self.added or self.removed or self.changed)
+        return not (self.added or self.removed or self.changed or self.moved or self.cleared)
 
 
 def _newer(a: OrderInfo | None, b: OrderInfo | None) -> OrderInfo | None:
@@ -203,10 +211,88 @@ class BomDocument:
         s.name = new
         return new
 
-    def replace_source(self, index: int, parts: list[Part], pdf_path: str | Path) -> None:
-        """回路図のPDFを更新: その基板の部品を入れ替える(発注情報・非表示はそのまま)。"""
+    def replace_source(self, index: int, parts: list[Part], pdf_path: str | Path) -> PdfDiff:
+        """回路図のPDFを更新: その基板の部品を入れ替え、発注情報と非表示の印を新しい部品に付け直す。
+
+        部品の種類は、値とフットプリントで見分ける(PDFには部品の ID が入っていないため)。
+          - 番号も種類も同じ: そのまま
+          - 番号だけ変わった(R3 → R5、R3 と R5 の入れ替わり): 同じ種類の部品に引き継ぐ。候補が2つ以上あって
+            発注情報が違うときは、番号の順に割り当てて check に入れる
+          - 同じ番号で値が変わった: 消す(ユーザーの要望。前の部品の URL などで発注しないように)
+          - 同じ番号でサイズ(フットプリントから読んだもの。1608 → 2012 など)が変わった: 消す(ユーザーの要望)
+          - 同じ番号・値・サイズで、フットプリントだけが変わった: 残して check に入れる
+            (QFN のようにピン数まで読めないものや、サイズを読めないものどうしも、ここに入る)
+          - なくなった部品: 消す(あとで同じ番号の別の部品ができたときに付かないように)
+        """
         s = self.sources[index]
+        diff = self.diff_parts(parts, index)
+        old = {self.qualify(s, p.reference): p for p in s.parts}
+        new = {self.qualify(s, p.reference): p for p in parts}
+
+        def kind(p: Part) -> tuple[str, str]:
+            return p.value, p.footprint
+
+        def info(ref: str) -> tuple[dict, bool]:
+            p = old[ref]
+            return self.row_order(ref, f"{p.value}|{p.footprint}", None).to_dict(), ref in hidden
+
+        def content(ref: str) -> tuple[dict, bool]:
+            row, hid = info(ref)
+            return {**row, "updated": ""}, hid
+
+        def has_info(ref: str) -> bool:
+            row, hid = info(ref)
+            return hid or not OrderInfo.from_dict(row).is_empty
+
+        hidden = set(self.hidden)
+        stay = {r for r in old if r in new and kind(old[r]) == kind(new[r])}
+        olds: dict[tuple[str, str], list[str]] = {}
+        news: dict[tuple[str, str], list[str]] = {}
+        for refs, src, out in ((old, old, olds), (new, new, news)):
+            for r in sorted((r for r in refs if r not in stay), key=_natural):
+                out.setdefault(kind(src[r]), []).append(r)
+        pairs: dict[str, str] = {}  # 今の番号 → 前の番号
+        for k, targets in news.items():
+            sources = olds.get(k, [])
+            unsure = any(content(r) != content(sources[0]) for r in sources[1:])
+            # 部品が減ったときは、発注情報のあるものから割り当てる(番号の順は保つ)
+            if len(sources) > len(targets):
+                sources = sorted(sorted(sources, key=lambda r: not has_info(r))[:len(targets)], key=_natural)
+            for a, b in zip(sources, targets):
+                if has_info(a):
+                    pairs[b] = a
+                    diff.moved.append((a, b))
+                    if unsure:
+                        diff.check.append(b)
+        used = set(pairs.values())
+        for r in sorted((r for r in old if r in new and r not in stay), key=_natural):
+            if r in used or not has_info(r):
+                continue
+            same_size = size_from_footprint(old[r].footprint) == size_from_footprint(new[r].footprint)
+            if r not in pairs and old[r].value == new[r].value and same_size:
+                pairs[r] = r
+                diff.check.append(r)
+            else:
+                diff.cleared.append(r)
+
+        carried = {b: info(a) for b, a in pairs.items()}  # 入れ替わりがあるので、書き換える前に全部読む
+        gone = (set(old) | set(new)) - stay
+        self.rows = {r: v for r, v in self.rows.items() if r not in gone}
+        self.hidden = [r for r in self.hidden if r not in gone]
+        for ref, (row, hid) in carried.items():
+            self.rows[ref] = row
+            if hid:
+                self.hide([ref])
         s.parts, s.pdf = list(parts), str(pdf_path)
+
+        # 引き継いだ部品は「増えた・消えた・変わった」には出さない
+        froms, tos = {a for a, _ in diff.moved}, {b for _, b in diff.moved}
+        diff.added = [r for r in diff.added if r not in tos]
+        diff.removed = [r for r in diff.removed if r not in froms]
+        diff.changed = [r for r in diff.changed if r not in tos and r not in diff.cleared]
+        diff.moved.sort(key=lambda m: _natural(m[0]))
+        diff.check.sort(key=_natural)
+        return diff
 
     def snapshot(self) -> tuple:
         """「戻る」のための、回路図PDF・発注情報・非表示の写し。"""
@@ -265,8 +351,9 @@ class BomDocument:
                    orders=orders, rows={r: v for r, v in rows.items() if v},
                    source_pdf=data.get("source_pdf", ""), path=str(path), sources=sources)
 
-    def save(self, path: str | Path, db: PartsDB | None) -> None:
+    def save(self, path: str | Path, db: PartsDB | None, exclude_mounting_holes: bool = True) -> None:
         """ファイルに保存する。すべての行の発注情報を "rows" に書く。
+        exclude_mounting_holes は、AI 向けの一覧("overview")だけに使う(もとのデータには全部入れる)。
 
         空の行も書く。書いておかないと、次に開いたとき、同じ種類のパーツの発注情報
         (部品DB)が勝手に入ってしまうため。
@@ -278,6 +365,9 @@ class BomDocument:
         data = {
             "schema": SCHEMA,
             "saved": datetime.now().isoformat(timespec="seconds"),
+            "readme": README,
+            "overview": build_overview(self.build_lines(exclude_mounting_holes, db)[0],
+                                       [s.name for s in self.sources]),
             "sources": [{"name": s.name, "pdf": s.pdf,
                          "parts": [{"reference": p.reference, "value": p.value,
                                     "footprint": p.footprint, "page": p.page, "fields": p.fields}

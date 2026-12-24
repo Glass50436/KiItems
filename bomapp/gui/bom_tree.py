@@ -14,6 +14,7 @@ from ..core.grouping import (
 )
 from ..core.akizuki import is_product_url
 from ..core.digikey import product_number_from_url
+from ..core.export import board_of
 from ..core.models import BomLine, split_by_order, _join_unique
 from ..core.suppliers import (
     SEARCH_SUPPLIERS, supplier_choices, supplier_name, supplier_id_from_name,
@@ -176,6 +177,7 @@ class BomTree(QTreeWidget):
         super().__init__(parent)
         self.lines: list[BomLine] = []
         self.supplier_filter: str | None = None
+        self.board_filter: str | None = None  # 基板名(None はすべて。回路図PDFが2枚以上のときだけ使う)
         self.text_filter = ""
         self._line_by_ref: dict[str, BomLine] = {}
         self._updating = False
@@ -267,6 +269,14 @@ class BomTree(QTreeWidget):
         self.supplier_filter = sid
         self.rebuild()
 
+    def set_board_filter(self, board: str | None):
+        self.board_filter = board
+        self.rebuild()
+
+    def _in_board(self, ref: str) -> bool:
+        """絞り込んでいる基板の部品か。手で追加した部品には基板がないので、絞り込むと出ない。"""
+        return self.board_filter is None or board_of(ref) == self.board_filter
+
     def set_text_filter(self, text: str):
         self.text_filter = text.strip().lower()
         self.rebuild()
@@ -292,6 +302,8 @@ class BomTree(QTreeWidget):
     def _match(self, refs: list[str], line: BomLine) -> bool:
         """絞り込み。まとめた行は、どれか1つのパーツが当てはまれば出す。"""
         for ref in refs:
+            if not self._in_board(ref):
+                continue
             o = line.order_for(ref)
             if self.supplier_filter is not None and o.supplier != self.supplier_filter:
                 continue
@@ -383,7 +395,8 @@ class BomTree(QTreeWidget):
             top = QTreeWidgetItem()
             top.setFlags(Qt.ItemIsEnabled)
             top.setData(0, CAT_ROLE, cat)
-            top.setData(0, Qt.UserRole + 4, sum(len(r) for r, _ in rows))  # 個数(見出しの文字)
+            # 個数(見出しの文字)。基板で絞り込んでいれば、その基板の部品だけを数える
+            top.setData(0, Qt.UserRole + 4, sum(1 for refs, _ in rows for r in refs if self._in_board(r)))
             top.setToolTip(0, "クリックで折りたたみ・展開")
             for c in range(self.columnCount()):
                 top.setBackground(c, BG_CAT)

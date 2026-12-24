@@ -53,7 +53,7 @@ from ..core.manual_parts import ManualPart, ManualPartsStore
 from .add_part_dialog import AddPartDialog
 from .apply_same_dialog import ApplySameDialog
 from .partsdb_dialogs import RegisterDialog, PickFromDbDialog
-from .help_dialog import HelpDialog
+from .help_dialog import HelpDialog, KICAD_GUIDE_HTML, KICAD_GUIDE_TITLE
 from ..core.partsdb import DbEntry
 from .bom_tree import BomTree, out_of_stock_label
 from .supplier_dialog import SupplierListDialog
@@ -288,7 +288,8 @@ ADD_GUIDE = ("ここに回路図PDFをドラッグ&ドロップするか、こ�
 
 class DropArea(QLabel):
     """上の点線の欄。ドラッグ&ドロップの案内と、開いている部品リストの情報を出す。
-    クリックすると clicked を出す(回路図PDFのプレビュー、またはファイルを開く)。"""
+    クリックすると clicked を出す(回路図PDFのプレビュー、またはファイルを開く)。
+    右端に「KiCadからPDFを取り込む方法」のボタン(btn_guide)を置く(ユーザーの要望)。"""
     clicked = Signal()
 
     def __init__(self, parent=None):
@@ -298,10 +299,23 @@ class DropArea(QLabel):
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(64)
         self.setFrameShape(QFrame.StyledPanel)
+        self.btn_guide = QPushButton(KICAD_GUIDE_TITLE, self)
+        self.btn_guide.setToolTip("KiCad で回路図PDFを作って、KiItems に取り込むまでの手順を表示します")
+        self.btn_guide.setFocusPolicy(Qt.TabFocus)
+        self.setWordWrap(True)  # 幅が狭いときは折り返す(文がボタンの下に隠れないように)
+        self.btn_guide.ensurePolished()
+        # 右の余白をボタンの分だけ空ける。ボタンは余白の中に置く(レイアウトだと余白の内側に入ってしまう)
         self.setStyleSheet(
             "QLabel { border: 2px dashed #9AA7B8; border-radius: 8px;"
-            " color: #4A5568; background: #F7F9FC; font-size: 13px; padding: 8px; }"
+            " color: #4A5568; background: #F7F9FC; font-size: 13px; padding: 8px;"
+            f" padding-right: {self.btn_guide.sizeHint().width() + 24}px; }}"
             "QLabel:hover { background: #EEF3FA; border-color: #6F8FB8; }")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        size = self.btn_guide.sizeHint()
+        self.btn_guide.setGeometry(self.width() - size.width() - 14, (self.height() - size.height()) // 2,
+                                   size.width(), size.height())
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
@@ -453,7 +467,7 @@ class MainWindow(QMainWindow):
         self.act_xlsx.triggered.connect(lambda: self.export_as("xlsx"))
         self.act_csv = QAction("CSVに書き出し…", self)
         self.act_csv.triggered.connect(lambda: self.export_as("csv"))
-        self.act_json = QAction("JSONに書き出し(スマホ用)…", self)
+        self.act_json = QAction("JSONに書き出し…", self)
         self.act_json.triggered.connect(lambda: self.export_as("json"))
 
         self.act_backups = QAction("バックアップのフォルダを開く", self)
@@ -566,6 +580,7 @@ class MainWindow(QMainWindow):
 
         self.drop = DropArea()
         self.drop.clicked.connect(self._on_drop_clicked)
+        self.drop.btn_guide.clicked.connect(self.show_kicad_guide)
         root.addWidget(self.drop)
 
         # 絞り込みバー。左端に表示の切り替え(一覧で表示 / まとめて表示)
@@ -599,6 +614,21 @@ class MainWindow(QMainWindow):
         self.cb_filter.currentIndexChanged.connect(
             lambda _: self.tree.set_supplier_filter(self.cb_filter.currentData()))
         bar.addWidget(self.cb_filter)
+        # 基板で絞り込み(ユーザーの要望)。回路図PDFが2枚以上のときだけ出す(_refresh_board_choices)
+        self.board_box = QWidget()
+        board_bar = QHBoxLayout(self.board_box)
+        board_bar.setContentsMargins(16, 0, 0, 0)
+        board_bar.addWidget(QLabel("基板で絞り込み:"))
+        self.cb_board = QComboBox()
+        self.cb_board.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.cb_board.setToolTip("選んだ基板で使う部品だけを表示します。\n"
+                                 "「まとめて表示」の部品数・在庫・必要数は、すべての基板を合わせた数です"
+                                 "(基板ごとの数は、基板名の列に出ます)")
+        self.cb_board.currentIndexChanged.connect(
+            lambda _: self.tree.set_board_filter(self.cb_board.currentData()))
+        board_bar.addWidget(self.cb_board)
+        self.board_box.hide()
+        bar.addWidget(self.board_box)
         bar.addSpacing(16)
         bar.addWidget(QLabel("検索:"))
         self.ed_search = QLineEdit()
@@ -1173,6 +1203,9 @@ class MainWindow(QMainWindow):
         self._autosave()  # 前の部品リストの編集を書いてから
         self._end_session()
         self.doc = doc
+        self.cb_board.blockSignals(True)
+        self.cb_board.clear()  # 基板は部品リストごとに違うので、絞り込みは「すべて」に戻す
+        self.cb_board.blockSignals(False)
         if doc.path and is_cloud_path(doc.path):
             self._begin_session()  # Google ドライブの部品リスト: 全員の編集を重ねてから一覧を作る
         self.statusBar().clearMessage()
@@ -1217,6 +1250,7 @@ class MainWindow(QMainWindow):
         self.tree.show_all_categories = self.doc is not None and not self.doc.parts
         # 基板の名前(回路図PDFの順)。2つ以上なら、まとめて表示で基板ごとの部品数の列を出す
         self.tree.boards = [s.name for s in self.doc.sources] if self.doc is not None else []
+        self._refresh_board_choices()
         self.tree.set_lines(self.lines)
         self._refresh_supplier_choices()
         self._update_summary()
@@ -1257,7 +1291,7 @@ class MainWindow(QMainWindow):
         ユーザーの要望)。
         """
         try:
-            self.doc.save(path, None)
+            self.doc.save(path, None, self.settings.exclude_mounting_holes)
             if self.session is not None and self.session.path != path:
                 self._end_session()  # 別の名前で保存した: 前のファイルの共有はやめる
             if self.session is None and is_cloud_path(path):
@@ -1312,7 +1346,7 @@ class MainWindow(QMainWindow):
             if self.session is not None:
                 self.session.record_local(self.doc)
             else:
-                self.doc.save(self.doc.path, None)
+                self.doc.save(self.doc.path, None, self.settings.exclude_mounting_holes)
         except Exception as ex:
             log_error("自動保存", ex)
             self.statusBar().showMessage(f"自動保存できませんでした: {ex}", 10000)
@@ -1501,7 +1535,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("回路図PDFに変更はありませんでした。", 5000)
                 return
             before = self.doc.snapshot()
-            self.doc.replace_source(index, new_parts, path)
+            diff = self.doc.replace_source(index, new_parts, path)
             self._push_doc_state(f"回路図PDFからの更新({self.doc.sources[index].name})", before)
         self.settings.last_dir = str(path.parent)
         self.settings.last_pdf_dir = str(path.parent)
@@ -1597,6 +1631,9 @@ class MainWindow(QMainWindow):
         before = self.doc.snapshot()
         old = s.name
         new = self.doc.rename_source(index, name)
+        i = self.cb_board.findData(old)
+        if i >= 0:
+            self.cb_board.setItemData(i, new)  # この基板で絞り込んでいれば、名前を変えたあとも続ける
         self._push_doc_state(f"基板名を変更({old} → {new})", before)
 
     def remove_source(self, index: int, parent=None):
@@ -1638,14 +1675,25 @@ class MainWindow(QMainWindow):
                 rows.append(f"増えた部品 {len(diff.added)} 個: {_refs_text(diff.added)}")
             if diff.removed:
                 rows.append(f"消えた部品 {len(diff.removed)} 個: {_refs_text(diff.removed)}")
+            if diff.moved:
+                shown = "、".join(f"{a} → {b}" for a, b in diff.moved[:20])
+                more = f" ほか {len(diff.moved) - 20} 個" if len(diff.moved) > 20 else ""
+                rows.append(f"番号が変わった部品 {len(diff.moved)} 個(発注情報を引き継ぎました): {shown}{more}")
+            if diff.cleared:
+                rows.append(f"値かサイズが変わったので、発注情報を消した部品 {len(diff.cleared)} 個: "
+                            f"{_refs_text(diff.cleared)}")
             if diff.changed:
                 rows.append(f"値・フットプリントが変わった部品 {len(diff.changed)} 個: "
                             f"{_refs_text(diff.changed)}")
+            if diff.check:
+                rows.append(f"\n【確認してください】発注情報が合っていないかもしれない部品 {len(diff.check)} 個: "
+                            f"{_refs_text(diff.check)}\n"
+                            "(フットプリントが変わったか、同じ種類の部品が2つ以上あって、番号の順に引き継ぎました)")
             text = "\n".join(rows)
         QMessageBox.information(
             self, "回路図のPDFを更新",
             f"{path.name} の内容を取り込みました。\n\n{text}\n\n"
-            "入力済みの発注情報・手で追加した部品・非表示はそのまま残っています。\n"
+            "ほかの部品の発注情報・手で追加した部品・非表示は、そのまま残っています。\n"
             "(取り込む前に戻すときは Ctrl+Z)")
 
     # ================= 手で追加した部品 =================
@@ -1660,7 +1708,10 @@ class MainWindow(QMainWindow):
         self.undo_stack.push(ManualPartCommand(self, part, added=True))
         self._rebuild_lines()
         self._set_modified(True)
-        self.tree.select_ref(part.ref)
+        if not self.tree.select_ref(part.ref) and self.tree.board_filter is not None:
+            # 手で追加した部品には基板がない。追加したのに見えないと困るので、基板の絞り込みを解く
+            self.cb_board.setCurrentIndex(0)
+            self.tree.select_ref(part.ref)
         self.statusBar().showMessage(f"部品を追加しました: {name}({part.ref})", 4000)
 
     def delete_part(self, ref: str):
@@ -2229,6 +2280,22 @@ class MainWindow(QMainWindow):
         self._rebuild_lines()
         QMessageBox.information(self, "部品データベース", f"次のファイルを使います。\n{path}")
 
+    def _refresh_board_choices(self):
+        """「基板で絞り込み」に、いまの基板を入れる。基板が1つ以下なら欄ごと隠し、絞り込みもやめる。
+        一覧は作り直さない(このあと tree.set_lines で作り直す)。"""
+        boards = self.tree.boards
+        current = self.cb_board.currentData()
+        self.cb_board.blockSignals(True)
+        self.cb_board.clear()
+        self.cb_board.addItem("すべて", None)
+        if len(boards) > 1:
+            for b in boards:
+                self.cb_board.addItem(b, b)
+        self.cb_board.setCurrentIndex(max(self.cb_board.findData(current), 0))  # なくなった基板なら「すべて」
+        self.cb_board.blockSignals(False)
+        self.board_box.setVisible(len(boards) > 1)
+        self.tree.board_filter = self.cb_board.currentData()
+
     def _refresh_supplier_choices(self):
         """設定の「発注先の一覧」を、絞り込みと発注先のプルダウンに反映する。"""
         self.tree.supplier_ids = list(self.settings.suppliers)
@@ -2349,9 +2416,10 @@ class MainWindow(QMainWindow):
         """「一覧で表示」に切り替えて、その部品の行を選んで見せる。"""
         self.set_grouped_view(False)
         if not self.tree.select_ref(ref, center=True):
-            # 絞り込み(発注先・検索)で隠れているときは、絞り込みを解いてから探す
+            # 絞り込み(発注先・基板・検索)で隠れているときは、絞り込みを解いてから探す
             self.ed_search.clear()
             self.cb_filter.setCurrentIndex(0)
+            self.cb_board.setCurrentIndex(0)
             self.tree.select_ref(ref, center=True)
         self.tree.setFocus()
         self.statusBar().showMessage(f"{ref} の場所を表示しました(一覧で表示)。", 4000)
@@ -2476,6 +2544,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "書き出しに失敗", f"{ex}\n(ファイルをExcelで開いていませんか?)")
             return
         self.statusBar().showMessage(f"書き出しました: {path}", 5000)
+
+    def show_kicad_guide(self):
+        """点線の欄の「KiCadからPDFを取り込む方法」。開いたまま、KiItems や KiCad を操作できる。"""
+        win = getattr(self, "_kicad_guide", None)
+        if win is None:
+            win = self._kicad_guide = HelpDialog(self, KICAD_GUIDE_TITLE, KICAD_GUIDE_HTML, (560, 620))
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def show_help(self):
         """「ヘルプ → 使い方」(F1)。閉じなくても作業を続けられるよう、別のウィンドウで出す。"""

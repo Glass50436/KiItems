@@ -1,4 +1,4 @@
-"""「ヘルプ → 使い方」(F1)の画面。
+"""「ヘルプ → 使い方」(F1)と、「KiCadからPDFを取り込む方法」の画面。
 
 以前は右の詳細パネルの下に説明文を置いていたが、ボタンが増えて見切れたので、ここに移した。
 """
@@ -8,7 +8,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextBrowser, QVBoxLayout
 
-HELP_HTML = """
+_STYLE = """
 <style>
   body { color: #1A1A1A; font-size: 10.5pt; }
   h2 { color: #1F3A5F; font-size: 12.5pt; margin: 14px 0 4px 0; }
@@ -16,10 +16,13 @@ HELP_HTML = """
   .key { background: #EEF0F3; border: 1px solid #C7CBD1; padding: 0 4px; }
   table.keys td { padding: 2px 10px 2px 0; }
 </style>
+"""
 
+HELP_HTML = _STYLE + """
 <h2>1. 開く</h2>
 <ul>
-  <li>KiCad の回路図エディタで「ファイル → プロット」から出力したPDF(KiCad 7以降)か、
+  <li>KiCad の回路図エディタで「ファイル → プロット」から出力したPDF(KiCad 7以降。
+      くわしい手順は、点線の欄の「KiCadからPDFを取り込む方法」)か、
       保存した部品リスト(.kiitems)を、ウィンドウにドラッグ&ドロップするか「開く」で開きます。</li>
   <li>「<b>設定 → 部品リスト(.kiitems)を KiItems で開くようにする</b>」で一度登録すると、
       部品リストのファイルをダブルクリックするだけで開けます。</li>
@@ -100,6 +103,8 @@ HELP_HTML = """
   <li>回路図PDFが2枚以上あるときの「まとめて表示」では、リファレンスの列の代わりに、
       部品数の左に<b>基板ごとの部品数</b>の列(例: main / sub / power)が出ます。
       どのパーツが入っているかは、「同じ種類のパーツの一覧を表示」で確かめられます。</li>
+  <li>回路図PDFが2枚以上あるときは、一覧の上の<b>「基板で絞り込み」</b>で、選んだ基板の部品だけを表示できます。
+      まとめて表示の「部品数」「在庫」「必要数」は、絞り込んでもすべての基板を合わせた数です。</li>
   <li>まとめて表示では、右側(と右クリック)の「同じ種類のパーツにまとめて反映する」の代わりに
       「<b>同じ種類のパーツの一覧を表示</b>」が出ます。同じ種類の部品がリファレンスごとに別のウィンドウで並び、
       リファレンスをクリックすると「一覧で表示」に切り替わって、その部品の場所が表示されます。</li>
@@ -153,7 +158,9 @@ HELP_HTML = """
 <ul>
   <li>KiCad でPDFを出し直したら、ツールバーの「PDFの一覧を表示」で出る一覧の「更新」
       (または「ツール → 回路図のPDFを更新」)で新しいPDFを選びます。
-      増えた部品・消えた部品・変わった部品が知らされ、入力済みの内容はそのまま残ります。</li>
+      増えた部品・消えた部品・変わった部品が知らされます。</li>
+  <li>入力済みの内容は残ります。<b>番号が変わった部品</b>(例: R3 → R5)には、値とフットプリントが同じ部品を探して
+      引き継ぎます。<b>同じ番号で値かサイズが変わった部品</b>(例: 10k → 22k、1608 → 2012)と、なくなった部品の内容は消えます。</li>
   <li>ツールバーの「回路図PDFをプレビュー」で、回路図を別のウィンドウで見られます。
       <b>Ctrl+マウスのホイール</b>で、マウスのある場所を中心に拡大・縮小、<b>左ボタンでつかんで</b>動かせます。</li>
 </ul>
@@ -163,7 +170,7 @@ HELP_HTML = """
   <li>「ファイル → Excelに書き出し」で、部品一覧のシートと、発注先ごとの「発注_○○」シート
       (同じ部品をまとめて個数・必要数・小計つき)ができます。
       小計は「単価×必要数」です(必要数を入れていない部品は 0 として扱うので、0円です)。画面の右下の合計も同じです。
-      部品一覧のシートと CSV にも「部品数」「必要数」の列が入ります。CSV・JSON(スマホ用)にも書き出せます。</li>
+      部品一覧のシートと CSV にも「部品数」「必要数」の列が入ります。CSV・JSONにも書き出せます。</li>
   <li>回路図PDFが2枚以上あるときは、発注シートの「個数」が基板ごとの個数(例: main / sub / power)と
       「合計」(赤字)に分かれ、どの基板でいくつ使うかが分かります。</li>
 </ul>
@@ -180,16 +187,49 @@ HELP_HTML = """
 """
 
 
+# 点線の欄の「KiCadからPDFを取り込む方法」(ユーザーの要望。文もユーザーが確かめたもの)。
+# KiCad の項目の名前は、KiCad 10.0 の日本語の表示に合わせている
+KICAD_GUIDE_TITLE = "KiCadからPDFを取り込む方法"
+KICAD_GUIDE_HTML = _STYLE + """
+<h2>KiCad で PDF を作る</h2>
+<ol>
+  <li>KiCad で、回路図を<b>回路図エディター</b>で開きます。</li>
+  <li>「ファイル」→「<b>プロット...</b>」を選びます。</li>
+  <li>「出力フォーマット」で「<b>PDF</b>」を選びます。</li>
+  <li>「PDF オプション」の「<b>プロパティのポップアップを生成</b>」にチェックが入っていることを確かめます。<br>
+      KiItems は、ここで PDF に入る部品の情報を読みます。チェックがないと読み込めません。</li>
+  <li>「出力ディレクトリ」で保存先を選び、「<b>すべてのページをプロット</b>」を押します。</li>
+</ol>
+<h2>KiItems に取り込む</h2>
+<ol start="6">
+  <li>できた PDF を、KiItems の点線の欄にドラッグ&amp;ドロップします。欄をクリックして選ぶこともできます。</li>
+</ol>
+<h2>うまくいかないとき</h2>
+<ul>
+  <li><b>「部品データが埋め込まれていません」と出る</b>:4 のチェックを確かめて、PDF を作り直してください。</li>
+  <li><b>「印刷」から作った PDF は使えません。</b>必ず「プロット」から作ってください。</li>
+  <li>KiCad 7 以降が必要です。版によって、項目の名前や場所が少し違うことがあります。</li>
+</ul>
+<h2>回路図を直したとき</h2>
+<ul>
+  <li>PDF を作り直し、ツールバーの「PDFの一覧を表示」→「更新」で選びます。入力した発注先などは残ります
+      (番号が変わった部品にも引き継ぎます。同じ番号で値かサイズが変わった部品のものは消えます)。</li>
+</ul>
+"""
+
+
 class HelpDialog(QDialog):
-    def __init__(self, parent=None):
+    """説明の画面。html を渡さなければ「使い方」。"""
+    def __init__(self, parent=None, title: str = "使い方", html: str = HELP_HTML,
+                 size: tuple[int, int] = (620, 680)):
         super().__init__(parent)
-        self.setWindowTitle("使い方")
-        self.resize(620, 680)
+        self.setWindowTitle(title)
+        self.resize(*size)
         self.setWindowModality(Qt.NonModal)  # 開いたまま作業できる
         lay = QVBoxLayout(self)
         self.text = QTextBrowser()
         self.text.setOpenExternalLinks(True)
-        self.text.setHtml(HELP_HTML)
+        self.text.setHtml(html)
         lay.addWidget(self.text)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.button(QDialogButtonBox.Close).setText("閉じる")

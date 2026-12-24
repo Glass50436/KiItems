@@ -1036,3 +1036,194 @@ def test_updater_clean_temp(tmp_path):
             assert (locked / up.SETUP_NAME).exists()  # 使用中なら、エラーにせず残す
     assert not old.exists() and not empty.exists()
     assert (new / up.SETUP_NAME).exists() and (other / "memo.txt").exists() and (unrelated / up.SETUP_NAME).exists()
+
+
+def test_overview_for_ai(tmp_path: Path):
+    """.kiitems の先頭に、AI 向けの読み方と一覧を入れる(1.2.0)。開くときは読まない。"""
+    from bomapp.core.project import BomDocument
+    doc = BomDocument(parts=_doc_parts(), source_pdf="C:/x/main回路図.pdf")
+    doc.add_manual("ネジ M3", "", "その他")
+    doc.hide(["J1"])
+    doc.set_row_order("R1", OrderInfo(supplier="akizuki", part_no="123", unit_price=0.1, need=3, stock=0))
+    doc.set_row_order("R2", OrderInfo(name="別の名前", unit_price=5, out_of_stock=True))
+    path = tmp_path / "a.kiitems"
+    doc.save(path, None)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert list(data)[:4] == ["schema", "saved", "readme", "overview"]  # 先頭だけ読んでも分かるように
+    assert data["schema"] == "kicad-bom-project/7"  # 1.1.0 でも開けるように、番号は変えない
+    ov = data["overview"]
+    r1, r2, screw = ov["部品"]  # 非表示の J1 と取り付け穴 H1 は入らない
+    assert (r1["名前"], r1["個数"], r1["リファレンス"], r1["発注先"]) == ("10k", 1, "R1", "秋月電子")
+    assert (r1["小計(円)"], r1["在庫数"]) == (0.3, 0)  # 端数は出さない。0 は未入力と区別して書く
+    assert (r2["名前"], r2["回路図の値"], r2["在庫なし"]) == ("別の名前", "10k", True)
+    assert not {"発注先", "必要数", "小計(円)", "在庫数"} & set(r2)  # 未入力は書かない
+    assert screw["リファレンス"] == "追加1" and screw["分類"] == "その他"
+    assert (ov["基板"], ov["部品の種類"], ov["部品の個数"]) == (["main"], 3, 3)
+    assert (ov["発注先が未設定の種類"], ov["単価か必要数が未入力の種類"]) == (2, 2)
+    assert ov["合計金額(円・単価と必要数が入力された分だけ)"] == 0.3
+
+    doc.save(path, None, exclude_mounting_holes=False)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert any(i["リファレンス"] == "H1" for i in data["overview"]["部品"])
+
+    data["overview"]["部品"] = []  # 書き換えても、開いた内容は変わらない
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    again = BomDocument.load(path)
+    assert again.rows == doc.rows and again.hidden == ["J1"] and len(again.parts) == 4
+
+    BomDocument().save(tmp_path / "blank.kiitems", None)  # 空の部品リストも保存できる
+    assert json.loads((tmp_path / "blank.kiitems").read_text(encoding="utf-8"))["overview"]["部品"] == []
+
+
+def test_board_filter(tmp_path: Path, monkeypatch):
+    """基板で絞り込み(1.2.0): 基板が2つ以上のときだけ出て、その基板の部品がある行だけにする。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.bom_tree import REFS_ROLE
+    from bomapp.gui.main_window import MainWindow
+    w = MainWindow()
+    r = "Resistor_SMD:R_0603_1608Metric"
+    doc = BomDocument(parts=[Part("R1", "10k", r), Part("R2", "22k", r)], source_pdf="C:/x/main.pdf")
+    doc.add_manual("ネジ M3", "", "その他")
+    w._set_document(doc, None)
+
+    def shown():
+        tops = [w.tree.topLevelItem(i) for i in range(w.tree.topLevelItemCount())]
+        rows = [t.child(j).data(0, REFS_ROLE) for t in tops for j in range(t.childCount())]
+        return sorted(ref for refs in rows if refs for ref in refs)
+
+    assert w.board_box.isHidden() and shown() == ["R1", "R2", "追加1"]  # 基板が1つなら出さない
+    doc.add_source("C:/x/sub.pdf", [Part("R1", "10k", r), Part("R9", "1M", r)])
+    w._rebuild_lines()
+    assert not w.board_box.isHidden()
+    assert [w.cb_board.itemText(i) for i in range(w.cb_board.count())] == ["すべて", "main", "sub"]
+    w.cb_board.setCurrentIndex(2)
+    w.set_grouped_view(False)
+    assert shown() == ["sub:R1", "sub:R9"]
+    w.set_grouped_view(True)  # まとめた行は、ほかの基板の部品も含めて行ごと出す(入力は全部に入る)
+    assert shown() == ["main:R1", "sub:R1", "sub:R9"]
+    assert "2" in w.tree.topLevelItem(0).text(0) and "3" not in w.tree.topLevelItem(0).text(0)  # 見出しは sub の分
+    w._rebuild_lines()
+    assert w.cb_board.currentData() == "sub"  # 作り直しても続く
+    monkeypatch.setattr(widgets.QInputDialog, "getText", lambda *a, **k: ("sub2", True))
+    w.rename_source(1)
+    assert w.cb_board.currentData() == w.tree.board_filter == "sub2"  # 名前を変えても続く
+    assert shown() == ["main:R1", "sub2:R1", "sub2:R9"]
+    doc.remove_source(1)
+    w._rebuild_lines()
+    assert w.board_box.isHidden() and w.tree.board_filter is None and shown() == ["R1", "R2", "追加1"]
+    w._modified = False
+    w.close()
+    app.processEvents()
+
+
+def test_kicad_guide_button(tmp_path: Path, monkeypatch):
+    """点線の欄の「KiCadからPDFを取り込む方法」: 説明だけが開き、PDFを選ぶ画面は出ない(1.2.0)。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.gui.main_window import MainWindow
+    opened = []
+    monkeypatch.setattr(MainWindow, "_on_drop_clicked", lambda self: opened.append(1))
+    w = MainWindow()
+    w.show()
+    app.processEvents()
+    assert w.drop.btn_guide.x() >= w.drop.contentsRect().right()  # 案内の文に重ならない
+    QTest.mouseClick(w.drop.btn_guide, Qt.LeftButton)
+    assert w._kicad_guide.isVisible() and not w._kicad_guide.isModal() and opened == []
+    assert "プロパティのポップアップを生成" in w._kicad_guide.text.toPlainText()
+    QTest.mouseClick(w.drop, Qt.LeftButton, pos=w.drop.rect().center())
+    assert opened == [1]  # 欄のほかの場所は、今までどおり
+    w._modified = False
+    w.close()
+    app.processEvents()
+
+
+def _pdf_update(old: dict, new: dict, urls: dict, hidden=()):
+    """部品 {番号: 値 か (値, フットプリント)} を更新して、(違い, {番号: URL}, 部品リスト) を返す。"""
+    from bomapp.core.project import BomDocument
+    def parts(d):
+        return [Part(r, *(v if isinstance(v, tuple) else (v, "R_0603"))) for r, v in d.items()]
+    doc = BomDocument(parts=parts(old), source_pdf="C:/x/a.pdf")
+    for r, u in urls.items():
+        doc.set_row_order(r, OrderInfo(url=u, need=2))
+    doc.hide(list(hidden))
+    diff = doc.replace_source(0, parts(new), "C:/x/b.pdf")
+    lines, _ = doc.build_lines(True, None)
+    return diff, {r: l.order_for(r).url for l in lines for r in l.references}, doc
+
+
+def test_pdf_update_carries_orders():
+    """回路図の更新: 番号が変わった部品に発注情報を引き継ぎ、値が変わった部品のものは消す(1.2.0)。"""
+    # 番号だけ変わった。引き継いだ部品は、増えた・消えた部品には出さない
+    d, u, doc = _pdf_update({"R1": "1k", "R3": "10k"}, {"R1": "1k", "R5": "10k"}, {"R1": "a", "R3": "b"})
+    assert u == {"R1": "a", "R5": "b"} and doc.rows["R5"]["need"] == 2 and "R3" not in doc.rows
+    assert (d.moved, d.added, d.removed, d.cleared, d.check) == ([("R3", "R5")], [], [], [], [])
+    # 番号が入れ替わった・1つずつずれた
+    d, u, _ = _pdf_update({"R3": "10k", "R5": "22k"}, {"R3": "22k", "R5": "10k"}, {"R3": "a", "R5": "b"})
+    assert u == {"R3": "b", "R5": "a"} and d.changed == [] and d.cleared == []
+    d, u, _ = _pdf_update({"R1": "1k", "R2": "2k", "R3": "3k"}, {"R1": "9k", "R2": "1k", "R3": "2k", "R4": "3k"},
+                          {"R1": "a", "R2": "b", "R3": "c"})
+    assert u == {"R1": "", "R2": "a", "R3": "b", "R4": "c"} and d.cleared == [] and d.changed == ["R1"]
+    # 同じ番号で値が変わった: 消す
+    d, u, doc = _pdf_update({"R3": "10k"}, {"R3": "22k"}, {"R3": "a"}, hidden=["R3"])
+    assert u == {"R3": ""} and d.cleared == ["R3"] and doc.hidden == [] and "R3" not in doc.rows
+    # サイズが変わった: 消す
+    chip = "Resistor_SMD:R_0603_1608Metric"
+    for fp in ("Resistor_SMD:R_0805_2012Metric", "Resistor_THT:R_Axial_DIN0207"):
+        d, u, _ = _pdf_update({"R3": ("10k", chip)}, {"R3": ("10k", fp)}, {"R3": "a"})
+        assert u == {"R3": ""} and d.cleared == ["R3"] and d.check == []
+    # サイズは同じで、手はんだ用のフットプリントに変わった: 残して、確かめてもらう
+    d, u, _ = _pdf_update({"R3": ("10k", chip)}, {"R3": ("10k", chip + "_Pad0.98x0.95mm_HandSolder")}, {"R3": "a"})
+    assert u == {"R3": "a"} and d.check == ["R3"] and d.cleared == []
+    # サイズを読めないフットプリントどうし: 残して、確かめてもらう
+    d, u, _ = _pdf_update({"R3": "10k"}, {"R3": ("10k", "R_0805")}, {"R3": "a"})
+    assert u == {"R3": "a"} and d.check == ["R3"] and d.cleared == []
+    # なくなった部品のものは消え、あとで同じ番号の別の部品ができても付かない
+    d, u, doc = _pdf_update({"R1": "1k", "R3": "10k"}, {"R1": "1k"}, {"R3": "a"})
+    assert d.removed == ["R3"] and "R3" not in doc.rows
+    # 同じ種類が2つ以上: 発注情報が同じなら確認は要らない。違えば番号の順に割り当てて確認に出す
+    same = ({"R1": "10k", "R2": "10k"}, {"R7": "10k", "R10": "10k"})
+    d, u, _ = _pdf_update(*same, {"R1": "a", "R2": "a"})
+    assert u == {"R7": "a", "R10": "a"} and d.check == []
+    d, u, _ = _pdf_update(*same, {"R1": "a", "R2": "b"})
+    assert u == {"R7": "a", "R10": "b"} and d.check == ["R7", "R10"]
+    # 部品が減ったら、発注情報のあるものを優先する
+    d, u, _ = _pdf_update({"R1": "10k", "R2": "10k"}, {"R7": "10k"}, {"R2": "b"})
+    assert u == {"R7": "b"} and d.moved == [("R2", "R7")] and d.removed == ["R1"] and d.check == ["R7"]
+    # 非表示の印も引き継ぐ
+    d, u, doc = _pdf_update({"J1": "Conn"}, {"J2": "Conn"}, {}, hidden=["J1"])
+    assert doc.hidden == ["J2"] and u == {} and d.moved == [("J1", "J2")]
+
+
+def test_pdf_update_other_board_and_shared(tmp_path: Path):
+    """2枚以上のとき、更新した基板だけが変わる。共有モードでも、ほかの人が同じ状態になる。"""
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession, doc_state
+    drive = tmp_path / "マイドライブ"
+    drive.mkdir()
+    kb = drive / "a.kiitems"
+    base = BomDocument(parts=[Part("R3", "10k", "f"), Part("R5", "22k", "f"), Part("R8", "1k", "f")],
+                       source_pdf="C:/x/main.pdf")
+    base.add_source("C:/x/sub.pdf", [Part("R3", "10k", "f")])
+    for r in ("main:R3", "main:R5", "main:R8", "sub:R3"):
+        base.set_row_order(r, OrderInfo(url=r))
+    base.save(kb, None)
+    a, b = BomDocument.load(kb), BomDocument.load(kb)
+    sa, sb = SyncSession(kb, "uA", "A"), SyncSession(kb, "uB", "B")
+    sa.start(a), sb.start(b)
+    snap = a.snapshot()
+    a.replace_source(0, [Part("R3", "22k", "f"), Part("R5", "10k", "f"), Part("R8", "2k", "f")], "C:/x/main.pdf")
+    assert {r: v["url"] for r, v in a.rows.items()} == {"main:R3": "main:R5", "main:R5": "main:R3", "sub:R3": "sub:R3"}
+    sa.record_local(a), sb.poll(b)
+    assert doc_state(a) == doc_state(b)
+    a.set_row_order("main:R8", OrderInfo(url="新しい"))  # 消したあとに入力したものも伝わる
+    sa.record_local(a), sb.poll(b)
+    assert b.rows["main:R8"]["url"] == "新しい" and doc_state(a) == doc_state(b)
+    a.restore(snap)  # Ctrl+Z
+    sa.record_local(a), sb.poll(b)
+    assert a.rows["main:R8"]["url"] == "main:R8" and doc_state(a) == doc_state(b)

@@ -42,7 +42,7 @@ ja.WelcomeFontName=Yu Gothic UI
 
 [Tasks]
 Name: "assoc"; Description: "部品リスト(.kiitems)をダブルクリックで開けるようにする"
-Name: "desktopicon"; Description: "デスクトップにショートカットを作る"; Flags: unchecked
+Name: "desktopicon"; Description: "デスクトップにショートカットを作る"
 
 [InstallDelete]
 ; 前の版の部品が残らないように消す(KiItems が入れたフォルダだけ)
@@ -54,7 +54,8 @@ Source: "{#ZipUrl}"; DestName: "{#ZipName}"; DestDir: "{app}"; Hash: "{#ZipSha25
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+; アプリの「更新する」では作らない(使う人が消したショートカットを、更新のたびに戻さないため)
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; Check: not IsUpdate
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\.kiitems"; ValueType: string; ValueData: "{#ProgId}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
