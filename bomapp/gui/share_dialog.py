@@ -39,7 +39,7 @@ class ShareDialog(QDialog):
         self.ed_name.setPlaceholderText("例: 山田")
         form.addRow("あなたの名前:", self.ed_name)
         self.ed_team = QLineEdit(settings.team_dir)
-        self.ed_team.setPlaceholderText("例: G:\\マイドライブ\\Lightus\\KiItems")
+        self.ed_team.setPlaceholderText("例: G:\\マイドライブ\\チーム名\\KiItems")
         browse = QPushButton("参照…")
         browse.clicked.connect(self._browse)
         row = QWidget()

@@ -6,18 +6,19 @@
 
 from __future__ import annotations
 
+import math
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QStackedWidget,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..core.partsdb import DbEntry, PartsDB
-from ..core.suppliers import supplier_name
+from ..core.suppliers import supplier_choices, supplier_name
 
 BG_SAME = QBrush(QColor("#E8F5E9"))  # 同じ種類の登録(一覧の上に並べる)
 TEXT = QBrush(QColor("#1A1A1A"))
@@ -46,13 +47,14 @@ class EntryDetail(QWidget):
               ("メーカー", lambda e: e.manufacturer),
               ("説明", lambda e: e.description)]
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, skip: tuple[str, ...] = ()):
         super().__init__(parent)
+        self.fields = [f for f in self.FIELDS if f[0] not in skip]
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.labels: list[QLabel] = []
-        for name, _ in self.FIELDS:
+        for name, _ in self.fields:
             lb = QLabel("-")
             lb.setWordWrap(True)
             lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -60,18 +62,86 @@ class EntryDetail(QWidget):
             self.labels.append(lb)
 
     def show_entry(self, e: DbEntry | None):
-        for lb, (_, get) in zip(self.labels, self.FIELDS):
+        for lb, (_, get) in zip(self.labels, self.fields):
             lb.setText((get(e) or "-") if e is not None else "-")
 
 
+class EntryEditor(QWidget):
+    """登録1件の中身を書き換える欄(EntryDetail と同じ並び)。"""
+    changed = Signal()
+    FIELDS = [("value", "値"), ("footprint", "フットプリント"), ("size", "サイズ"), ("name", "名前"),
+              ("supplier", "発注先"), ("part_no", "販売コード"), ("unit_price", "単価"), ("url", "URL"),
+              ("note", "メモ"), ("mpn", "メーカー型番"), ("manufacturer", "メーカー"), ("description", "説明")]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(4)
+        self.entry: DbEntry | None = None
+        self.edits: dict[str, QLineEdit] = {}
+        self.cb_supplier = QComboBox()
+        self.cb_supplier.currentIndexChanged.connect(lambda _: self.changed.emit())
+        for key, label in self.FIELDS:
+            if key == "supplier":
+                form.addRow(f"{label}:", self.cb_supplier)
+                continue
+            ed = QLineEdit()
+            ed.textChanged.connect(lambda _: self.changed.emit())
+            self.edits[key] = ed
+            form.addRow(f"{label}:", ed)
+        self.edits["unit_price"].setPlaceholderText("円(数字だけ)")
+
+    def set_entry(self, e: DbEntry, suppliers: list[str]):
+        self.entry = None  # 入れている間は「変わった」と数えない
+        o = e.order
+        price = "" if o.unit_price is None else (
+            str(int(o.unit_price)) if o.unit_price == int(o.unit_price) else str(o.unit_price))
+        for key, text in {"value": e.value, "footprint": e.footprint, "size": e.display_size,
+                          "name": e.display_name, "part_no": o.part_no, "unit_price": price, "url": o.url,
+                          "note": o.note, "mpn": e.mpn, "manufacturer": e.manufacturer,
+                          "description": e.description}.items():
+            self.edits[key].setText(text)
+            self.edits[key].setCursorPosition(0)
+        self.cb_supplier.clear()
+        for sid, name in supplier_choices(suppliers, [o.supplier]):
+            self.cb_supplier.addItem(name, sid)
+        self.cb_supplier.setCurrentIndex(self.cb_supplier.findData(o.supplier))
+        self.entry = e
+        self._first = self._values()
+        self.changed.emit()
+
+    def _values(self) -> dict[str, str]:
+        return {k: ed.text().strip() for k, ed in self.edits.items()} | {
+            "supplier": self.cb_supplier.currentData() or ""}
+
+    def is_changed(self) -> bool:
+        return self.entry is not None and self._values() != self._first
+
+    def result_entry(self) -> DbEntry:
+        """直した内容。入力がおかしければ ValueError(画面に出す文)。"""
+        v = self._values()
+        if not v["value"]:
+            raise ValueError("値を入力してください。")
+        text = v["unit_price"].replace(",", "").replace("円", "").strip()
+        try:
+            price = float(text) if text else None
+        except ValueError:
+            price = math.nan
+        if price is not None and not (math.isfinite(price) and price >= 0):
+            raise ValueError("単価には 0 以上の数字を入力してください。")
+        return self.entry.edited(**{**v, "unit_price": price})
+
+
 class RegisterDialog(QDialog):
-    """「この部品をデータベースに登録する」: 登録する内容を見せて、確かめてから登録する。"""
+    """「この部品をデータベースに登録する」: 登録する内容を見せて、確かめてから登録する。
+    メモはここで書き換えられる(ユーザーの要望)。結果は note()。部品リストのほうのメモは変えない。"""
 
     def __init__(self, entry: DbEntry, target: str, same_kind: list[DbEntry], db_path: str,
                  parent=None):
         super().__init__(parent)
         self.setWindowTitle("この部品をデータベースに登録する")
-        self.resize(560, 560)
+        self.resize(560, 700 if same_kind else 560)
         lay = QVBoxLayout(self)
         head = QLabel(f"{target} の情報を、部品データベースに登録します。\n"
                       "リファレンス(R1 など)は登録しません。")
@@ -80,7 +150,7 @@ class RegisterDialog(QDialog):
 
         box = QGroupBox("登録する内容")
         bl = QVBoxLayout(box)
-        detail = EntryDetail()
+        detail = EntryDetail(skip=("メモ",))  # メモは下の入力欄に出す
         detail.show_entry(entry)
         bl.addWidget(detail)
         lay.addWidget(box)
@@ -107,6 +177,15 @@ class RegisterDialog(QDialog):
         where.setWordWrap(True)
         where.setStyleSheet("color: #666; font-size: 11px;")
         lay.addWidget(where)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 8, 0, 8)
+        row.addWidget(QLabel("メモ:"))
+        self.ed_note = QLineEdit(entry.order.note)
+        self.ed_note.setPlaceholderText("データベースに残すメモ(空でもかまいません)")
+        self.ed_note.setClearButtonEnabled(True)
+        row.addWidget(self.ed_note, 1)
+        lay.addLayout(row)
         lay.addStretch(1)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -116,6 +195,9 @@ class RegisterDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
+    def note(self) -> str:
+        return self.ed_note.text().strip()
+
 
 class PickFromDbDialog(QDialog):
     """「データベースから部品を登録する」: 登録した部品を選び、その情報を選んだ部品に入れる。
@@ -124,25 +206,30 @@ class PickFromDbDialog(QDialog):
     検索欄で絞り込める。選んだ登録の中身は下に表示する。
     delete: 登録を部品データベースから消す関数(消したら True)。
 
-    manage=True のときは「設定 → 部品データベースを編集」として使う: 登録を確かめて削除するだけで、
+    manage=True のときは「設定 → 部品データベースを開く」として使う: 登録を確かめて、直すか削除するだけで、
     部品には入れない(「この内容を入れる」「名前・サイズも入れる」は出さない)。
+    save: 直した登録を書き込む関数(書けたら True)。「部品情報の編集」で使う(ユーザーの要望)。
+    suppliers: 発注先の選択肢(設定の「発注先の一覧」)。
     """
 
     COLS = ["", "値", "サイズ", "名前", "発注先", "販売コード", "単価", "登録日"]
 
     def __init__(self, db: PartsDB, key: str, target: str,
-                 delete: Callable[[DbEntry], bool], parent=None, manage: bool = False):
+                 delete: Callable[[DbEntry], bool], parent=None, manage: bool = False,
+                 save: Callable[[DbEntry], bool] | None = None, suppliers: list[str] | None = None):
         super().__init__(parent)
         self.manage = manage
-        self.setWindowTitle("部品データベースを編集" if manage else "データベースから部品を登録する")
-        self.resize(860, 640)
+        self.setWindowTitle("部品データベース" if manage else "データベースから部品を登録する")
+        self.resize(860, 700 if manage else 640)
         self.db, self.key, self.delete = db, key, delete
+        self.save, self.suppliers = save, list(suppliers or [])
+        self.editing = False
         self._names_touched = False
 
         lay = QVBoxLayout(self)
         if manage:
             head = QLabel("部品データベースに登録した部品です。選ぶと、下に内容が出ます。\n"
-                          "不要な登録は「データベースから削除」で消せます(削除する前に確認します)。")
+                          "「部品情報の編集」で内容を直せます。不要な登録は「データベースから削除」で消せます。")
         else:
             head = QLabel(f"部品データベースから登録を選ぶと、その情報を {target} に入れます。")
         head.setWordWrap(True)
@@ -186,6 +273,11 @@ class PickFromDbDialog(QDialog):
         bl = QVBoxLayout(box)
         self.detail = EntryDetail()
         bl.addWidget(self.detail)
+        self.editor = EntryEditor()
+        self.editor.changed.connect(lambda: self.btn_save.setEnabled(self.editor.is_changed()))
+        self.editor.hide()
+        bl.addWidget(self.editor)
+        self.box = box
         lay.addWidget(box)
 
         self.cb_names = QCheckBox("名前・サイズも入れる")
@@ -198,6 +290,18 @@ class PickFromDbDialog(QDialog):
         self.btn_delete.setToolTip("選んだ登録を、部品データベースから消します")
         self.btn_delete.clicked.connect(self._delete)
         bottom.addWidget(self.btn_delete)
+        self.btn_edit = QPushButton("部品情報の編集")
+        self.btn_edit.setToolTip("選んだ登録の内容を書き換えます")
+        self.btn_edit.clicked.connect(self._start_edit)
+        self.btn_save = QPushButton("保存")
+        self.btn_save.setToolTip("書き換えた内容を、部品データベースに保存します")
+        self.btn_save.clicked.connect(self._save_edit)
+        self.btn_discard = QPushButton("変更内容を破棄")
+        self.btn_discard.setToolTip("書き換えた内容を捨てて、元の内容に戻します")
+        self.btn_discard.clicked.connect(self._end_edit)
+        for b in (self.btn_edit, self.btn_save, self.btn_discard):
+            b.hide()
+            bottom.addWidget(b)
         bottom.addStretch(1)
         self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.bb.button(QDialogButtonBox.Ok).setText("この内容を入れる")
@@ -211,11 +315,17 @@ class PickFromDbDialog(QDialog):
             self.bb.button(QDialogButtonBox.Ok).hide()
             self.bb.button(QDialogButtonBox.Cancel).setText("閉じる")
             self.list.setColumnHidden(0, True)  # 「同じ種類」の印は使わない
+            self.btn_edit.setVisible(save is not None)
+            # 検索欄で Enter を押しても、削除や「閉じる」が動かないようにする
+            for b in (self.btn_delete, self.btn_edit, self.btn_discard, self.bb.button(QDialogButtonBox.Cancel)):
+                b.setAutoDefault(False)
         self.refresh()
 
     # ---- 一覧 ----
-    def refresh(self):
-        selected = self.selected_entry()
+    def refresh(self, select_id: str = ""):
+        if not select_id:
+            selected = self.selected_entry()
+            select_id = selected.id if selected is not None else ""
         text = self.ed_search.text().strip().lower()
         self.list.clear()
         entries = self.db.sorted_for(self.key)
@@ -236,7 +346,7 @@ class PickFromDbDialog(QDialog):
                 if same:
                     it.setBackground(c, BG_SAME)
             self.list.addTopLevelItem(it)
-            if selected is not None and e.id == selected.id:
+            if e.id == select_id:
                 self.list.setCurrentItem(it)
         self.stack.setCurrentWidget(self.lbl_empty if not entries else self.list)
         if self.list.currentItem() is None and self.list.topLevelItemCount():
@@ -258,6 +368,7 @@ class PickFromDbDialog(QDialog):
         self.detail.show_entry(e)
         self.bb.button(QDialogButtonBox.Ok).setEnabled(e is not None)
         self.btn_delete.setEnabled(e is not None)
+        self.btn_edit.setEnabled(e is not None)
         if e is not None and not self._names_touched:
             # 同じ種類なら名前・サイズもそのまま使える。違う種類の名前は入れないのが安全
             self.cb_names.setChecked(e.key == self.key)
@@ -265,6 +376,69 @@ class PickFromDbDialog(QDialog):
     def _accept_if_selected(self):
         if self.selected_entry() is not None and not self.manage:
             self.accept()
+
+    # ---- 部品情報の編集 ----
+    def _set_editing(self, on: bool):
+        self.editing = on
+        before = self.size()
+        # 先に隠してから出す(一瞬でも両方が並ぶと、画面が縦に広がったままになる)
+        (self.detail if on else self.editor).hide()
+        (self.editor if on else self.detail).show()
+        self.box.setTitle("登録の内容を編集" if on else "選んだ登録の内容")
+        self.btn_edit.setVisible(not on)
+        self.btn_save.setVisible(on)
+        self.btn_discard.setVisible(on)
+        self.btn_save.setDefault(on)
+        for w in (self.list, self.ed_search):  # 直している間は、ほかの登録に移らない
+            w.setEnabled(not on)
+        self.btn_delete.setEnabled(not on and self.selected_entry() is not None)
+        # 入力欄のほうが背が高いので、小さい画面では広がる。終わったら元の大きさに戻す
+        self.box.layout().activate()
+        self.layout().activate()
+        if on:
+            self._sizes = (before, self.size())
+        elif before == self._sizes[1]:  # 編集中に手で大きさを変えていたら、そのまま
+            self.resize(self._sizes[0])
+
+    def _start_edit(self):
+        e = self.selected_entry()
+        if e is None or self.save is None:
+            return
+        self.editor.set_entry(e, self.suppliers)
+        self._set_editing(True)
+        self.editor.edits["value"].setFocus()
+
+    def _end_edit(self):
+        self._set_editing(False)
+        self.list.setFocus()
+
+    def _save_edit(self) -> bool:
+        try:
+            e = self.editor.result_entry()
+        except ValueError as ex:
+            QMessageBox.warning(self, "部品情報の編集", str(ex))
+            return False
+        if not self.save(e):  # 書けなければ、入力を残したまま続ける
+            return False
+        self._end_edit()
+        self.refresh(e.id)
+        return True
+
+    def reject(self):
+        """閉じる・Esc・×: 直した内容を保存していなければ確かめる。"""
+        if self.editing and self.editor.is_changed():
+            box = QMessageBox(QMessageBox.Question, "部品情報の編集",
+                              "変更内容を保存していません。保存しますか?", QMessageBox.NoButton, self)
+            b_save = box.addButton("保存", QMessageBox.AcceptRole)
+            b_discard = box.addButton("変更内容を破棄", QMessageBox.DestructiveRole)
+            b_back = box.addButton("編集に戻る", QMessageBox.RejectRole)
+            box.setDefaultButton(b_save)
+            box.setEscapeButton(b_back)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is not b_discard and not (clicked is b_save and self._save_edit()):
+                return
+        super().reject()
 
     def _delete(self):
         e = self.selected_entry()

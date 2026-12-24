@@ -52,14 +52,15 @@ class DbSetupDialog(QDialog):
             lay.addWidget(b)
 
         button("Google ドライブの部品データベースに参加する…",
-               "チームの共有フォルダ(例: G:\\共有ドライブ\\Lightus\\KiItems)を選びます。\n"
+               "チームの共有フォルダ(例: G:\\共有ドライブ\\チーム名\\KiItems)を選びます。\n"
                "そこに部品データベースがなければ、新しく作ります。発注先の一覧もチームで共有します",
                JOIN, primary=True)
         button("このパソコンだけで使う",
                "部品データベースを、このパソコンの %APPDATA%\\KiItems に作ります(ほかの人とは共有しません)",
                LOCAL)
         button("部品データベースのファイルを直接選ぶ…",
-               "部品データベースのファイル(parts_db.json)を選びます", FILE)
+               "部品データベースのファイル(parts_db.json)を選びます。\n"
+               "フォルダにまだなければ、そこに作ります(いまの登録も写します)", FILE)
         later = QPushButton("あとで決める")
         later.clicked.connect(lambda: self._done(LATER))
         lay.addWidget(later, 0, Qt.AlignRight)

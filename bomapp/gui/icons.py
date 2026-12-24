@@ -103,6 +103,15 @@ def _book(d: _Pen, half: float, top: float, height: float):
         d.p.drawPath(path)
 
 
+def _db(d: _Pen):
+    """開いた本(左右のページに字)。"""
+    _book(d, 10.4, 6, 15)
+    d.use(_ARROW, 1.5)
+    for y in (8.6, 12.2, 15.8):
+        d.line((5, y - 0.4), (8.8, y))
+        d.line((15.2, y), (19, y - 0.4))
+
+
 def _db_register(d: _Pen):
     """本にペンで書き加えている。"""
     _book(d, 10, 6.6, 14.2)
@@ -183,6 +192,7 @@ _DRAW = {
     "url_open": _url_open,        # 地球
     "same_kind": _same_kind,      # 横線3本(同じ種類のパーツの一覧を表示)
     "apply_same": _apply_same,    # 横線3本 + 右下から中心への矢印(まとめて反映する)
+    "db": _db,                    # 本(部品データベース)
     "db_register": _db_register,  # 本 + 書き加えているペン
     "db_pick": _db_pick,          # 本 + ページから左右へ出ていく矢印
     "no_stock": _no_stock,        # 段ボール3つ + 全体に大きなバツ印

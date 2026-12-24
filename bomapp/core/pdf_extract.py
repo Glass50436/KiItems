@@ -6,7 +6,7 @@ KiCad 7以降のPDFでは、部品記号ごとに「リンク注釈」が付い�
     ShM([
     ["Reference = C4"],
     ["Value = WEC3R0335QG 3.3F 3V"],
-    ["Footprint = NewLightus:EDLC_D8.0mm_P3.50mm_Vertical"],
+    ["Footprint = MyLib:EDLC_D8.0mm_P3.50mm_Vertical"],
     ]);
 
 これを読み取るので、画面の文字を読むOCRと違って正確に取れる。

@@ -1227,3 +1227,310 @@ def test_pdf_update_other_board_and_shared(tmp_path: Path):
     a.restore(snap)  # Ctrl+Z
     sa.record_local(a), sb.poll(b)
     assert a.rows["main:R8"]["url"] == "main:R8" and doc_state(a) == doc_state(b)
+
+
+def test_choose_db_file(tmp_path: Path, monkeypatch):
+    """「部品データベースのファイルを直接選ぶ」: なければその場で作って今の登録を写し、あればそれを使う。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+    from bomapp.core.config import Settings
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+    warned, picked = [], []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(picked[-1]), ""))
+    w = MainWindow()
+
+    def choose(path):
+        picked.append(path)
+        w.change_db_path()
+        return [e.id for e in w.db.entries]
+
+    # 場所が決まっていないとき: 空の部品DBをすぐに作る(名前に .json がなくても付ける)
+    a = tmp_path / "a" / "parts_db.json"
+    a.parent.mkdir()
+    assert choose(a.with_suffix("")) == [] and a.is_file() and Settings.load().db_path == str(a)
+    w.db.add(DbEntry(value="10k", id="x1"))
+    w.db.save()
+    # 空のフォルダ: 今の登録を写して作る。もとのファイルは残る
+    b = tmp_path / "b" / "部品.json"
+    b.parent.mkdir()
+    assert choose(b) == ["x1"] and b.is_file() and not (b.parent / "parts_db.json").exists()
+    w.db.add(DbEntry(value="1k", id="x2"))
+    w.db.save()
+    # 今あるファイル: そのまま使い、書き換えない
+    before = a.read_bytes()
+    assert choose(a) == ["x1"] and a.read_bytes() == before
+    # 壊れたファイル: 前の部品DBのまま
+    bad = tmp_path / "bad.json"
+    bad.write_text("{", encoding="utf-8")
+    assert choose(bad) == ["x1"] and len(warned) == 1
+    assert w.db.path == a and Settings.load().db_path == str(a) and bad.read_text(encoding="utf-8") == "{"
+    # Google ドライブの中で、各自のファイルだけがある: 混ぜずに、全員の登録を使う
+    shared = PartsDB(tmp_path / "マイドライブ" / "parts_db.json", "uB")
+    shared.add(DbEntry(value="22k", id="x3"))
+    shared.save()
+    assert not shared.path.exists()
+    assert choose(shared.path) == ["x3"] and shared.path.is_file()
+
+
+def test_missing_db_notice(tmp_path: Path, monkeypatch):
+    """決めた場所に部品DBがなければ知らせる。場所を決めたときにファイルを作るので、使い始めには出ない。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+    from bomapp.core.config import Settings
+    from bomapp.core.partsdb import default_db_path
+    from bomapp.gui.db_setup_dialog import DbSetupDialog, LOCAL
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+    shown, answers, before = [], [], []
+
+    def fake_exec(box):
+        shown.append(box.text())
+        text = answers.pop(0)
+        if before:
+            before.pop()()
+        fake_exec.clicked = next(b for b in box.buttons() if b.text().startswith(text))
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: fake_exec.clicked)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    a, b = tmp_path / "db" / "parts_db.json", tmp_path / "db" / "renamed.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *x, **k: (str(b), ""))
+
+    PartsDB(a).save()
+    s = Settings.load()
+    s.db_path, s.db_setup_asked = str(a), True
+    s.save()
+    w = MainWindow()
+    w._first_run()
+    assert not shown                               # ある: 知らせない
+    w.db.add(DbEntry(value="10k", id="x1"))
+    w.db.save()
+
+    a.rename(b)
+    w = MainWindow()                               # 名前を変えて起動: 「あとで」
+    answers.append("あとで")
+    w._first_run()
+    assert len(shown) == 1 and not w.db.configured and not a.exists()
+    assert Settings.load().db_path == str(a)       # 次の起動でまた確かめる
+
+    w = MainWindow()                               # 「もう一度確かめる」: ファイルが戻っていれば続ける
+    answers.append("もう一度")
+    before.append(lambda: b.rename(a))
+    w._first_run()
+    assert len(shown) == 2 and [e.id for e in w.db.entries] == ["x1"]
+
+    a.rename(b)                                    # 起動中に名前が変わった: 登録の前に知らせ、選び直す
+    answers.append("選び直す")
+    assert w._ensure_db() and len(shown) == 3
+    assert w.db.path == b and [e.id for e in w.db.entries] == ["x1"] and not a.exists()
+
+    b.rename(a)                                    # 「新しく作る」
+    answers.append("新しく")
+    assert w._ensure_db() and len(shown) == 4 and b.is_file()
+
+    # 参加する・このパソコンだけで使う: すぐにファイルを作るので、登録する前に起動し直しても知らせない
+    monkeypatch.setattr(DbSetupDialog, "exec", lambda d: None)
+    monkeypatch.setattr(DbSetupDialog, "choice", lambda d: LOCAL)
+    w.setup_db()
+    assert w.db.exists and w.db.path == default_db_path()
+    team_dir = tmp_path / "マイドライブ" / "team"
+    w._apply_team_dir(str(team_dir))
+    assert (team_dir / "parts_db.json").is_file() and w.db.shared
+    w._first_run()
+    assert len(shown) == 4
+
+
+def test_register_note(tmp_path: Path, monkeypatch):
+    """「この部品をデータベースに登録する」の画面で書いたメモが部品DBに入る。部品リストのメモは変わらない。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.main_window import MainWindow
+    from bomapp.gui.partsdb_dialogs import RegisterDialog
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+    w = MainWindow()
+    w.db = PartsDB(tmp_path / "parts_db.json")
+    w.db.save()
+    doc = BomDocument(parts=[Part("R1", "10k", "Resistor_SMD:R_0603_1608Metric")], source_pdf="C:/x/main.pdf")
+    doc.set_row_order("R1", OrderInfo(note="前のメモ"))
+    w._set_document(doc, None)
+    assert w.tree.select_ref("R1")
+    seen = []
+
+    def fake_exec(dlg, text, ok):
+        seen.append(dlg.ed_note.text())
+        dlg.ed_note.setText(text)
+        return ok
+    monkeypatch.setattr(RegisterDialog, "exec", lambda d: fake_exec(d, "やめる", 0))
+    w.register_to_db()
+    assert PartsDB(w.db.path).entries == []  # キャンセル: 登録しない
+    monkeypatch.setattr(RegisterDialog, "exec", lambda d: fake_exec(d, " 5V で使う ", 1))
+    w.register_to_db()
+    assert [e.order.note for e in PartsDB(w.db.path).entries] == ["5V で使う"]
+    assert seen == ["前のメモ", "前のメモ"]  # 部品リストのメモが最初から入っていて、書き換えても変わらない
+    assert w.lines[0].order_for("R1").note == "前のメモ"
+    w._modified = False
+
+
+def test_db_entry_edited():
+    """登録の書き換え: 名前・サイズは、直していなければ値・フットプリントに合わせて変わる。"""
+    r = "Resistor_SMD:R_0805_2012Metric"
+    e = DbEntry(value="2.2k", footprint=r, size="2012", category="抵抗", order=OrderInfo(supplier="akizuki"))
+
+    def ed(src=e, **kw):
+        base = dict(value=src.value, footprint=src.footprint, size=src.display_size, name=src.display_name,
+                    supplier=src.order.supplier, part_no="", unit_price=None, url="", note="", mpn="",
+                    manufacturer="", description="")
+        return src.edited(**{**base, **kw})
+    a = ed(value="3.3k", footprint="Resistor_SMD:R_0603_1608Metric")
+    assert (a.display_name, a.display_size, a.order.name, a.order.size) == ("3.3k", "1608", "", "")
+    assert (a.id, a.registered, a.category) == (e.id, e.registered, "抵抗")
+    assert e.value == "2.2k"  # 元は変わらない
+    b = ed(size="特注", name="抵抗A", unit_price=12.5)
+    assert (b.display_name, b.display_size, b.order.unit_price) == ("抵抗A", "特注", 12.5)
+    assert DbEntry.from_dict(b.to_dict()) == b
+    assert ed(b, size="", name="").display_size == "2012"  # 空にすると、フットプリント・値のまま
+    assert ed(footprint="", size="大").display_size == "大"
+
+
+def test_db_update_shared(tmp_path: Path):
+    """共有の形: ほかの人の登録を直しても、その人のファイルは書かず、全員に直した1件だけが見える。"""
+    path = tmp_path / "マイドライブ" / "parts_db.json"
+    a = PartsDB(path, "uA")
+    a.add(DbEntry(value="10k", id="x1"))
+    a.save()
+    before = a.my_file.read_bytes()
+    b = PartsDB(path, "uB")
+    e = DbEntry.from_dict(b.entries[0].to_dict())
+    e.order.note = "Bが直した"
+    assert b.update(e)
+    b.save()
+    assert a.my_file.read_bytes() == before
+    for u in ("uA", "uB", "uC"):
+        assert [x.order.note for x in PartsDB(path, u).entries] == ["Bが直した"]
+    e2 = DbEntry.from_dict(e.to_dict())  # 自分の登録になったものは、そのまま置き換える
+    e2.order.note = "もう一度"
+    b = PartsDB(path, "uB")
+    assert b.update(e2) and e2.id == e.id
+    b.save()
+    assert [x.order.note for x in PartsDB(path, "uA").entries] == ["もう一度"]
+    assert not b.update(DbEntry(value="なし", id="none"))
+
+
+def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
+    """「部品データベースを開く」の「部品情報の編集」: 保存・変更内容を破棄・おかしな入力・保存せずに閉じる。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from bomapp.gui.main_window import MainWindow
+    from bomapp.gui.partsdb_dialogs import PickFromDbDialog
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+    warned, answers = [], []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+
+    def fake_exec(box):
+        text = answers.pop(0)
+        fake_exec.clicked = next(b for b in box.buttons() if b.text() == text)
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: fake_exec.clicked)
+    monkeypatch.setattr(MainWindow, "setup_db", lambda *a, **k: None)  # ほかのテストの画面の案内を出さない
+    w = MainWindow()
+    w.db = PartsDB(tmp_path / "parts_db.json")
+    w.db.add(DbEntry(value="2.2k", id="x1", order=OrderInfo(supplier="自作の店", unit_price=1234567, need=3)))
+    w.db.add(DbEntry(value="AZ1117", id="x2"))
+    w.db.save()
+    d = PickFromDbDialog(w.db, "", "", w._delete_db_entry, None, manage=True,
+                         save=w._update_db_entry, suppliers=["akizuki"])
+    d.show()
+
+    def stored(i):
+        return next(e for e in PartsDB(w.db.path).entries if e.id == i)
+
+    assert d.btn_edit.isVisible() and not d.btn_save.isVisible()
+    d.refresh("x1")
+    d.btn_edit.click()
+    ed = d.editor
+    assert d.btn_save.isVisible() and d.btn_discard.isVisible() and not d.btn_edit.isVisible()
+    assert not d.btn_save.isEnabled() and not d.list.isEnabled() and not d.btn_delete.isEnabled()
+    assert ed.edits["unit_price"].text() == "1234567" and ed.cb_supplier.currentData() == "自作の店"
+    ed.edits["note"].setText("やめる")                 # 破棄
+    assert d.btn_save.isEnabled()
+    d.btn_discard.click()
+    assert not d.editing and stored("x1").order.note == ""
+
+    d.btn_edit.click()                                 # 前に破棄した入力は残らない
+    assert ed.edits["note"].text() == ""
+    ed.edits["unit_price"].setText("高い")             # おかしな入力: 保存せず、編集を続ける
+    d.btn_save.click()
+    ed.edits["unit_price"].setText("-1")
+    d.btn_save.click()
+    ed.edits["unit_price"].setText("1,200円")
+    ed.edits["value"].setText(" ")
+    d.btn_save.click()
+    assert len(warned) == 3 and d.editing and stored("x1").order.unit_price == 1234567
+    new = {"value": "3.3k", "footprint": "Resistor_SMD:R_0603_1608Metric", "size": "特注", "name": "抵抗",
+           "part_no": "125222", "url": "https://example.com/", "note": "メモ", "mpn": "M1",
+           "manufacturer": "メーカー", "description": "説明"}
+    for k, v in new.items():
+        ed.edits[k].setText(v)
+    ed.cb_supplier.setCurrentIndex(ed.cb_supplier.findData("akizuki"))
+    d.btn_save.click()
+    e = stored("x1")
+    assert not d.editing and d.selected_entry().id == "x1"
+    assert (e.value, e.footprint, e.display_size, e.display_name, e.order.supplier, e.order.part_no,
+            e.order.unit_price, e.order.url, e.order.note, e.mpn, e.manufacturer, e.description) == (
+        "3.3k", new["footprint"], "特注", "抵抗", "akizuki", "125222", 1200, new["url"], "メモ", "M1",
+        "メーカー", "説明")
+    assert stored("x2").value == "AZ1117"
+
+    d.btn_edit.click()                                 # 保存せずに閉じる
+    ed.edits["note"].setText("閉じるとき")
+    answers.append("編集に戻る")
+    d.reject()
+    assert d.isVisible() and d.editing
+    answers.append("保存")
+    d.reject()
+    assert not d.isVisible() and stored("x1").order.note == "閉じるとき"
+
+    d.show()                                           # 直している間に、ほかの人が消した
+    d.btn_edit.click()
+    ed.edits["note"].setText("遅い")
+    other = PartsDB(w.db.path)
+    other.remove("x1")
+    other.save()
+    d.btn_save.click()
+    assert len(warned) == 4 and d.editing and [x.id for x in PartsDB(w.db.path).entries] == ["x2"]
+    answers.append("変更内容を破棄")
+    d.reject()
+    assert not d.isVisible() and not answers
+
+    d.show()                                           # 編集を終えたら、画面の大きさは元に戻る
+    d._end_edit()
+    d.refresh("x2")
+    for h in (900, 560, 1):                            # 1: いちばん小さい画面(編集中は広がる)
+        d.resize(860, h)
+        app.processEvents()
+        size = d.size()
+        for finish in (d.btn_discard, d.btn_save):
+            d.btn_edit.click()
+            app.processEvents()
+            assert d.editing
+            ed.edits["note"].setText(f"{h}")
+            if finish is d.btn_save:
+                ed.edits["mpn"].setText(f"{h}")
+            finish.click()
+            app.processEvents()
+            assert not d.editing and d.size() == size
+    d.reject()
+
+    pick = PickFromDbDialog(w.db, "", "R1", w._delete_db_entry, None)  # 部品に入れる画面には出さない
+    assert pick.btn_edit.isHidden() and pick.btn_save.isHidden()

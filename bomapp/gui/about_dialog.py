@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QTextBrowser, Q
 
 from .. import APP_NAME, APP_VERSION
 
-AUTHOR_TEXT = "このソフトは Lightus の Glass50436 によって作成されました。"
+AUTHOR_TEXT = "このソフトは Glass50436 によって作成されました。"
 CONTACT_EMAIL = "glass50436@gmail.com"
 
 NOTICE_HTML = f"""
@@ -31,7 +31,7 @@ NOTICE_HTML = f"""
 ただし、所属団体の中で渡すことと、GitHub の規約で認められている GitHub 上での閲覧・フォークは除きます。
 ほかの人に紹介するときは、公式の配布ページを案内してください。</p>
 <p>正式な条件は、KiItems のフォルダにある LICENSE.md(利用許諾条件)です。<br>
-Copyright (c) 2026 Glass50436 (Lightus)</p>
+Copyright (c) 2026 Glass50436</p>
 
 <h3>3. 無保証・免責</h3>
 <p>このソフトの表示や計算(回路図PDFからの部品の読み取り・単価・小計・在庫など)が正しいことは保証しません。

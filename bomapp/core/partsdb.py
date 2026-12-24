@@ -81,6 +81,28 @@ class DbEntry:
                    manufacturer=line.manufacturer, description=line.description,
                    category=line.category, order=o)
 
+    def edited(self, *, value: str, footprint: str, size: str, name: str, supplier: str, part_no: str,
+               unit_price: float | None, url: str, note: str, mpn: str, manufacturer: str,
+               description: str) -> "DbEntry":
+        """画面で直した内容の写し(ID・登録日・分類はそのまま)。size と name は画面に出ている文字。"""
+        e = DbEntry.from_dict(self.to_dict())
+        fp_size = size_from_footprint(footprint)
+        if not self.order.size and size == self.size and footprint != self.footprint and fp_size:
+            size = fp_size  # サイズは直さずにフットプリントだけ変えた: 新しいフットプリントのサイズにする
+        if not self.order.name and name == self.value:
+            name = ""       # 名前は直していない: 値と同じまま
+        e.value, e.footprint, e.mpn = value, footprint, mpn
+        e.manufacturer, e.description = manufacturer, description
+        o = e.order
+        if fp_size:         # フットプリントからサイズが分かる: 違うサイズを入れたときだけ覚える
+            e.size, o.size = fp_size, "" if size in ("", fp_size) else size
+        else:
+            e.size, o.size = size, ""
+        o.name = "" if name == value else name
+        o.supplier, o.part_no, o.unit_price, o.url, o.note = supplier, part_no, unit_price, url, note
+        o.updated = datetime.now().isoformat(timespec="seconds")
+        return e
+
     def to_dict(self) -> dict:
         return {"id": self.id, "registered": self.registered, "value": self.value,
                 "footprint": self.footprint, "size": self.size, "mpn": self.mpn,
@@ -143,6 +165,11 @@ class PartsDB:
     @property
     def my_file(self) -> Path:
         return self.users_dir / f"{self.user_id}.json"
+
+    @property
+    def exists(self) -> bool:
+        """部品DBのファイルがあるか(共有の形では、各自のファイルのフォルダだけのこともある)。"""
+        return self.configured and (self.path.exists() or self.users_dir.parent.exists())
 
     # ---- 読み書き ----
     def load(self) -> None:
@@ -210,6 +237,24 @@ class PartsDB:
             if e.id == entry_id:
                 return self.entries.pop(i)
         return None
+
+    def update(self, entry: DbEntry) -> bool:
+        """同じ ID の登録を、直した内容に置き換える。もうなければ False。
+        共有の形で、自分の登録でないときは、元の登録を「消した」と書き、直したものを自分の登録として足す
+        (ほかの人のファイルは書かない)。そのとき entry には新しい ID が付く。"""
+        i = next((i for i, e in enumerate(self.entries) if e.id == entry.id), None)
+        if i is None:
+            return False
+        if self.shared:
+            j = next((j for j, e in enumerate(self._mine) if e.id == entry.id), None)
+            if j is not None:
+                self._mine[j] = entry
+            else:
+                self._removed.add(entry.id)
+                entry.id = uuid.uuid4().hex
+                self._mine.append(entry)
+        self.entries[i] = entry
+        return True
 
     def same_kind(self, key: str) -> list[DbEntry]:
         """同じ種類(値とフットプリントが同じ)の登録。新しい順。"""

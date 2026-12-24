@@ -59,7 +59,7 @@ def main():
     if sys.platform == "win32" and not getattr(sys, "frozen", False):
         # py で動かすと、タスクバーに Python のアイコンが出るので、別のアプリとして扱ってもらう
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lightus.KiItems.dev")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Glass50436.KiItems.dev")
     app.setWindowIcon(app_icon())
     app.setPalette(light_palette())
     app.setStyleSheet(STYLE)

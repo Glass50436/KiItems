@@ -426,7 +426,7 @@ class MainWindow(QMainWindow):
         self.act_open.triggered.connect(self.open_dialog)
 
         self.act_merge = QAction(action_icon("merge", padded=False), "複数の部品リストを統合…", self)
-        self.act_merge.setIconText("複数の部品リストを統合")  # ツールバーでは「…」を付けない
+        self.act_merge.setIconText("部品リストを統合")  # ツールバーだけ短い名前にする(ユーザーの要望)
         self.act_merge.setToolTip("保存した部品リスト(.kiitems)をいくつか選び、合わせた新しい部品リストを作ります")
         self.act_merge.triggered.connect(self.merge_lists)
 
@@ -482,8 +482,9 @@ class MainWindow(QMainWindow):
         self.act_digikey.setToolTip("DigiKey の商品ページのURLから商品名・品番・単価を読み込むための設定")
         self.act_digikey.triggered.connect(self.edit_digikey_settings)
 
-        self.act_db_edit = QAction("部品データベースを編集…", self)
-        self.act_db_edit.setToolTip("部品データベースに登録した部品を確かめたり、削除したりします")
+        self.act_db_edit = QAction(action_icon("db", padded=False), "部品データベースを開く…", self)
+        self.act_db_edit.setIconText("部品データベース")  # ツールバーでの名前(ユーザーの要望)
+        self.act_db_edit.setToolTip("部品データベースに登録した部品を確かめたり、内容を直したり、削除したりします")
         self.act_db_edit.triggered.connect(self.edit_db)
         self.act_db_path = QAction("部品データベースの場所を設定…", self)
         self.act_db_path.setToolTip("Google ドライブの部品データベースに参加する・このパソコンだけで使う など")
@@ -502,7 +503,7 @@ class MainWindow(QMainWindow):
         self.act_help = QAction("使い方", self)
         self.act_help.setShortcut(QKeySequence.HelpContents)  # F1
         self.act_help.triggered.connect(self.show_help)
-        self.act_update = QAction("更新を確認…", self)
+        self.act_update = QAction("ソフトの更新の確認…", self)
         self.act_update.triggered.connect(lambda: self.check_update(manual=True))
         self.act_update.setVisible(bool(GITHUB_REPO))  # 公開する場所が決まるまでは出さない
         self.act_about = QAction("このソフトについて", self)
@@ -543,10 +544,11 @@ class MainWindow(QMainWindow):
         sm.addAction(self.act_db_open)
         sm.addSeparator()
         sm.addAction(self.act_assoc)
+        sm.addSeparator()
+        sm.addAction(self.act_update)  # いちばん下(「ヘルプ」から移した。ユーザーの要望)
         hm = m.addMenu("ヘルプ(&H)")
         hm.addAction(self.act_help)
         hm.addSeparator()
-        hm.addAction(self.act_update)
         hm.addAction(self.act_about)
 
         tb = QToolBar("メイン", self)
@@ -558,8 +560,7 @@ class MainWindow(QMainWindow):
             tb.widgetForAction(a).setToolButtonStyle(Qt.ToolButtonIconOnly)
         tb.addSeparator()
         tb.addAction(self.act_open)
-        tb.addAction(self.act_save)
-        tb.addAction(self.act_preview)  # 保存の右隣
+        tb.addAction(self.act_preview)  # 「保存」は置かない(「ファイル」メニューと Ctrl+S。ユーザーの要望)
         # 回路図PDFが2枚以上のときは、押すと候補(基板ごとのPDF)のメニューを出す(ユーザーの要望)。
         # メニューの中身は開く直前に作る(_fill_preview_menu)
         self.preview_menu = QMenu(self)
@@ -570,6 +571,7 @@ class MainWindow(QMainWindow):
         self.btn_preview.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
         tb.addAction(self.act_sources)  # 以前の「回路図のPDFを更新」の場所(更新はこの一覧から)
         tb.addAction(self.act_merge)  # PDFの一覧の右隣(ユーザーの要望)
+        tb.addAction(self.act_db_edit)  # 部品リストを統合の右隣(ユーザーの要望)
         # Excel・CSV・JSONへの書き出しはツールバーに置かない(「ファイル」メニューから使う)
         self.addToolBar(tb)
 
@@ -2029,9 +2031,51 @@ class MainWindow(QMainWindow):
     def _ensure_db(self) -> bool:
         """部品DBの場所が決まっていなければ、決める画面を出す。使えるようになれば True。"""
         if self.db.configured:
-            return True
+            return self._check_db()
         self.setup_db()
         return self.db.configured
+
+    def _check_db(self) -> bool:
+        """決めた場所に部品DBがなければ知らせて、選び直してもらう(ユーザーの要望)。使えるなら True。
+        「あとで」なら、次に起動するまで部品DBを使わない(元の名前で空のファイルを作り、登録が分かれるのを防ぐ)。"""
+        if not self.db.configured:
+            return False
+        while not self.db.exists:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("部品データベース")
+            box.setText(f"部品データベースが見つかりません。\n{self.db.path}")
+            box.setInformativeText(
+                "ファイルやフォルダの名前・場所を変えた場合は、「選び直す」で今のファイルを選んでください。\n"
+                "Google ドライブにある場合は、パソコン版の Google ドライブを起動してから「もう一度確かめる」を押してください。")
+            pick = box.addButton("選び直す…", QMessageBox.AcceptRole)
+            retry = box.addButton("もう一度確かめる", QMessageBox.ActionRole)
+            new = box.addButton("新しく作る", QMessageBox.ActionRole)
+            new.setToolTip("登録が0件の部品データベースを、この場所に作ります")
+            later = box.addButton("あとで", QMessageBox.RejectRole)
+            box.setDefaultButton(pick)
+            box.setEscapeButton(later)
+            box.exec()
+            if box.clickedButton() is pick:
+                self.change_db_path()
+            elif box.clickedButton() is retry:
+                self._reload_db()
+                self._rebuild_lines()
+            elif box.clickedButton() is new:
+                try:
+                    self._create_db_file()
+                except OSError as ex:
+                    QMessageBox.warning(self, "部品データベース", f"作れませんでした。\n{ex}")
+            else:
+                self.db = PartsDB("", self.settings.user_id)  # 設定の場所はそのまま(次の起動でまた確かめる)
+                self._rebuild_lines()
+                return False
+        return True
+
+    def _create_db_file(self):
+        """部品DBのファイルがまだなければ、0件で作る(登録するまでファイルがないと、なくなったのと区別できない)。"""
+        if not self.db.exists:
+            PartsDB(self.db.path).save()  # user_id を渡さない: 各自のファイルではなく parts_db.json を作る
 
     def _open_db_folder(self):
         if self._ensure_db():
@@ -2071,6 +2115,10 @@ class MainWindow(QMainWindow):
             s.team_dir = ""
             s.db_path = str(default_db_path())
             self.db = PartsDB(s.db_path, s.user_id)
+            try:
+                self._create_db_file()
+            except OSError as ex:
+                QMessageBox.warning(self, "部品データベース", f"作れませんでした。\n{ex}")
             self._after_db_change(f"部品データベースを、このパソコンだけで使います。\n{s.db_path}")
         elif choice == FILE:
             self.change_db_path()
@@ -2094,6 +2142,7 @@ class MainWindow(QMainWindow):
             s.team_dir = new_team
             s.db_path = str(db_path)
             self.db = PartsDB(db_path, s.user_id)
+            self._create_db_file()
             messages.append(f"部品データベース: {db_path}"
                             + ("(いままでの部品データベースを写しました)" if copied else ""))
             ids = team.load_team_suppliers(new_team)
@@ -2111,6 +2160,7 @@ class MainWindow(QMainWindow):
     def _first_run(self):
         """初めて起動したとき: 部品DBの場所がまだ決まっていなければ聞く(1回だけ)。"""
         if self.settings.db_setup_asked:
+            self._check_db()
             return
         self.settings.db_setup_asked = True
         self.settings.save()
@@ -2130,6 +2180,7 @@ class MainWindow(QMainWindow):
         dlg = RegisterDialog(entry, who, self.db.same_kind(entry.key), str(self.db.path), self)
         if not dlg.exec():
             return
+        entry.order.note = dlg.note()
         try:
             self.db.load()  # 書く直前にも読み直し、他のメンバーの登録を消さない
             self.db.add(entry)
@@ -2181,11 +2232,24 @@ class MainWindow(QMainWindow):
             f"データベースの「{entry.display_name}」の情報を {who} に入れました(Ctrl+Z で戻せます)", 6000)
 
     def edit_db(self):
-        """「設定 → 部品データベースを編集」: 部品データベースの登録を確かめ、削除する。"""
+        """「設定 → 部品データベースを開く」: 部品データベースの登録を確かめ、直す・削除する。"""
         if not self._ensure_db():
             return
         self._reload_db()
-        PickFromDbDialog(self.db, "", "", self._delete_db_entry, self, manage=True).exec()
+        PickFromDbDialog(self.db, "", "", self._delete_db_entry, self, manage=True,
+                         save=self._update_db_entry, suppliers=self.settings.suppliers).exec()
+
+    def _update_db_entry(self, entry: DbEntry) -> bool:
+        """「部品情報の編集」の保存。"""
+        try:
+            self.db.load()  # 書く直前に読み直し、他のメンバーの登録を消さない
+            if not self.db.update(entry):
+                raise ValueError("この登録は、ほかの人が削除したか、書き換えました。画面を開き直してください。")
+            self.db.save()
+            return True
+        except Exception as ex:
+            QMessageBox.warning(self, "保存できません", f"部品データベースに保存できませんでした。\n{ex}")
+            return False
 
     def _delete_db_entry(self, entry: DbEntry) -> bool:
         try:
@@ -2268,17 +2332,35 @@ class MainWindow(QMainWindow):
         self._sync_strip()
 
     def change_db_path(self):
+        """部品DBのファイルを選ぶ。今あるファイルならそれを使い、なければその場所に作る。"""
+        start = str(self.db.path) if self.db.configured else team.DB_NAME
+        if self.db.configured and not self.db.exists:
+            start = str(self.db.path.parent)  # 見つからないファイルの名前は入れない(押し間違えて、空で作らないように)
         path, _ = QFileDialog.getSaveFileName(
-            self, "部品データベースのファイル(共有フォルダも可)",
-            str(self.db.path), "部品データベース (*.json)",
+            self, "部品データベースのファイルを選ぶ(なければ、その場所に作ります)",
+            start, "部品データベース (*.json)",
             options=QFileDialog.DontConfirmOverwrite)
         if not path:
             return
-        self.settings.db_path = path
-        self.settings.save()
-        self.db = PartsDB(path, self.settings.user_id)
-        self._rebuild_lines()
-        QMessageBox.information(self, "部品データベース", f"次のファイルを使います。\n{path}")
+        target = Path(path if path.lower().endswith(".json") else path + ".json")
+        try:
+            message = f"次のファイルを使います。\n{target}"
+            if not target.exists():
+                # すぐに作る(登録するまでファイルがないと、次に選ぶときに見つからない)。いまの登録も写す
+                _, copied = team.prepare_team_db(target.parent, self.settings.db_path,
+                                                 self.settings.user_id, target.name)
+                if not copied:
+                    PartsDB(target).save()
+                message = f"部品データベースを、次の場所に作りました。\n{target}" + (
+                    "\n\nいままでの登録を写しました(もとのファイルは残っています)。" if copied else "")
+            db = PartsDB(target, self.settings.user_id)
+        except (OSError, ValueError) as ex:  # 読めない・作れないときは、いままでの部品DBのまま
+            QMessageBox.warning(self, "部品データベース",
+                                f"このファイルは使えませんでした。部品データベースは変えていません。\n{target}\n\n{ex}")
+            return
+        self.db = db
+        self.settings.db_path = str(target)
+        self._after_db_change(message)
 
     def _refresh_board_choices(self):
         """「基板で絞り込み」に、いまの基板を入れる。基板が1つ以下なら欄ごと隠し、絞り込みもやめる。
@@ -2606,7 +2688,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "更新を確認できません", error)
             return
         if not newer:
-            QMessageBox.information(self, "更新を確認", f"いまの {APP_NAME} {APP_VERSION} が最新です。")
+            QMessageBox.information(self, "ソフトの更新の確認", f"いまの {APP_NAME} {APP_VERSION} が最新です。")
             return
         if self._update_win is not None and shiboken6.isValid(self._update_win):
             self._update_win.raise_()

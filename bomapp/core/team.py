@@ -24,11 +24,12 @@ def team_db_path(team_dir: str | Path) -> Path:
     return Path(team_dir) / DB_NAME
 
 
-def prepare_team_db(team_dir: str | Path, current_db: str | Path, user_id: str = "") -> tuple[Path, bool]:
+def prepare_team_db(team_dir: str | Path, current_db: str | Path, user_id: str = "",
+                    name: str = DB_NAME) -> tuple[Path, bool]:
     """チームの部品DBの場所。まだなければ、いま使っている部品DBの登録を写して始める
     (いまの部品DBが共有の形でも、全員の登録を合わせたものを写す)。(場所, 写したか) を返す。"""
     from .partsdb import PartsDB  # 部品DBの読み書きはそちらに任せる
-    target = team_db_path(team_dir)
+    target = Path(team_dir) / name
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.with_name(target.name + "_KiItems").exists():
         return target, False
