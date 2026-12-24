@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QApplication
 
 from bomapp import APP_NAME, APP_VERSION
 from bomapp.core.project import EXTENSION
-from bomapp.core.updater import mark_running
+from bomapp.core.updater import clean_temp, mark_running
 from bomapp.gui.icons import app_icon
 from bomapp.gui.main_window import MainWindow
 
@@ -71,6 +71,7 @@ def main():
 
     if getattr(sys, "frozen", False):
         mark_running()  # 起動中に、インストーラーが入れ替えないように
+        clean_temp()
     w = MainWindow()
     w.show()
     # python main.py 回路図.pdf / 部品リスト.kiitems
@@ -82,6 +83,7 @@ def main():
 def _self_test(app) -> int:
     """KiItems.exe --self-test <結果のファイル>: 主な画面・部品の読み込み・書き出しの部品が
     .exe の中で使えるかを確かめ、結果をファイルに書く(0 なら成功)。設定は書き換えない。"""
+    import shutil
     import tempfile
     import traceback
     args = sys.argv[sys.argv.index("--self-test") + 1:]
@@ -114,6 +116,7 @@ def _self_test(app) -> int:
     except Exception:
         lines.append("NG" + chr(10) + traceback.format_exc())
         code = 1
+    shutil.rmtree(os.environ["APPDATA"], ignore_errors=True)
     out.write_text(chr(10).join(lines), encoding="utf-8")
     return code
 

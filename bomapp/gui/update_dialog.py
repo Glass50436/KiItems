@@ -102,7 +102,7 @@ class UpdateDialog(QDialog):
 
         def run():
             try:
-                folder = Path(tempfile.mkdtemp(prefix="KiItems_update_"))
+                folder = Path(tempfile.mkdtemp(prefix=updater.TEMP_PREFIX))
                 path = updater.download(rel, folder, lambda d, t: send(relay.progress, d, t), cancel.is_set)
                 send(relay.downloaded, path, None)
             except Exception as ex:

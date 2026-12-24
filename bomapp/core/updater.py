@@ -13,6 +13,8 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -24,6 +26,8 @@ SETUP_NAME = "KiItems-Setup.exe"
 MUTEX_NAME = "Lightus.KiItems.Running"  # 起動中の印。tools/installer.iss の Mutex と同じにする
 CHECK_INTERVAL = 24 * 60 * 60  # 秒。起動したときの確認は1日1回だけ
 TIMEOUT = 15
+TEMP_PREFIX = "KiItems_update_"  # ダウンロードに使う一時フォルダの名前の始まり
+TEMP_KEEP = 10 * 60  # 秒。これより新しい一時フォルダは、使っている途中かもしれないので消さない
 _HEADERS = {"User-Agent": "KiItems", "Accept": "application/vnd.github+json"}
 
 
@@ -120,6 +124,22 @@ def download(rel: Release, folder: Path, progress: Callable[[int, int], None] = 
         raise UpdateError(f"ダウンロードできませんでした。\n{ex}") from ex
     finally:
         part.unlink(missing_ok=True)
+
+
+def clean_temp(root: Path | None = None):
+    """前の更新で残った一時フォルダを消す(起動したときに呼ぶ)。使用中などで消せなければ、次の機会に消す。
+
+    消すのは、ここでダウンロードしたファイルだけ。ほかのファイルが入っているフォルダは残す。
+    """
+    for folder in (root or Path(tempfile.gettempdir())).glob(TEMP_PREFIX + "*"):
+        try:
+            if time.time() - folder.stat().st_mtime < TEMP_KEEP:
+                continue
+            for name in (SETUP_NAME, SETUP_NAME + ".part"):
+                (folder / name).unlink(missing_ok=True)
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 def mark_running():

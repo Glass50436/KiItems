@@ -35,6 +35,11 @@ VersionInfoVersion={#AppVersion}
 [Languages]
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
+[LangOptions]
+; 決めないと Segoe UI になり、英語が基本の Windows では日本語が □ になる
+ja.DialogFontName=Yu Gothic UI
+ja.WelcomeFontName=Yu Gothic UI
+
 [Tasks]
 Name: "assoc"; Description: "部品リスト(.kiitems)をダブルクリックで開けるようにする"
 Name: "desktopicon"; Description: "デスクトップにショートカットを作る"; Flags: unchecked

@@ -1011,3 +1011,28 @@ def test_updater(tmp_path):
     assert list((tmp_path / "d").iterdir()) == []  # 合わないファイルは残さない
     data["assets"][1]["digest"] = None
     assert not up.parse_release(data).installable
+
+
+def test_updater_clean_temp(tmp_path):
+    import os
+    from bomapp.core import updater as up
+    def make(name, files, age):
+        d = tmp_path / name
+        d.mkdir()
+        for f in files:
+            (d / f).write_text("x")
+        t = d.stat().st_mtime - age
+        os.utime(d, (t, t))
+        return d
+    old = make("KiItems_update_a", [up.SETUP_NAME, up.SETUP_NAME + ".part"], 3600)
+    empty = make("KiItems_update_b", [], 3600)
+    new = make("KiItems_update_c", [up.SETUP_NAME], 0)  # 使っている途中かもしれない
+    other = make("KiItems_update_d", ["memo.txt"], 3600)  # 知らないファイルは消さない
+    unrelated = make("other_app", [up.SETUP_NAME], 3600)
+    locked = make("KiItems_update_e", [up.SETUP_NAME], 3600)
+    with open(locked / up.SETUP_NAME, "rb"):
+        up.clean_temp(tmp_path)
+        if os.name == "nt":
+            assert (locked / up.SETUP_NAME).exists()  # 使用中なら、エラーにせず残す
+    assert not old.exists() and not empty.exists()
+    assert (new / up.SETUP_NAME).exists() and (other / "memo.txt").exists() and (unrelated / up.SETUP_NAME).exists()
