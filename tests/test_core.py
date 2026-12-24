@@ -1,0 +1,1013 @@
+"""コア処理のテスト。  実行: python -m pytest tests  (PDFは環境変数 BOM_TEST_PDF で指定)"""
+
+import json
+import sys
+import os
+from pathlib import Path
+
+import pytest
+
+from bomapp.core import extract_parts_from_pdf, group_parts, PartsDB, OrderInfo, export
+from bomapp.core.pdf_extract import parse_shm_script
+from bomapp.core.grouping import size_from_footprint, natural_key
+from bomapp.core.models import BomLine, Part, split_by_order
+from bomapp.core.partsdb import DbEntry
+
+PDF = os.environ.get("BOM_TEST_PDF", "")
+
+
+def test_parse_shm_unicode():
+    js = 'ShM([\n["Reference = C1"],\n["Value = 1\\u03BCF"],\n["Footprint = Capacitor_SMD:C_0805_2012Metric"],\n]);'
+    d = parse_shm_script(js)
+    assert d == {"Reference": "C1", "Value": "1μF",
+                 "Footprint": "Capacitor_SMD:C_0805_2012Metric"}
+
+
+def test_size_and_sort():
+    assert size_from_footprint("Resistor_SMD:R_1206_3216Metric") == "3216"  # ミリ表記
+    assert size_from_footprint("Package_TO_SOT_SMD:SOT-23") == "SOT-23"
+    assert sorted(["R10", "R2", "R1"], key=natural_key) == ["R1", "R2", "R10"]
+
+
+def test_search_keyword():
+    assert BomLine("100k", "Resistor_SMD:R_1206_3216Metric", ["R1"], size="1206").search_keyword == "100k 1206"
+    assert BomLine("XC8114AA01PR-G", "x:SOT-89-5", ["U6"], size="SOT-89").search_keyword == "XC8114AA01PR-G"
+
+
+def test_search_keyword_akizuki():
+    r = BomLine("10k", "Resistor_SMD:R_0603_1608Metric", ["R1"], size="0603")
+    c = BomLine("0.1uF", "Capacitor_SMD:C_0603_1608Metric", ["C3"], size="0603")
+    l = BomLine("10uH", "Inductor_SMD:L_0805_2012Metric", ["L1"], size="0805")
+    # 秋月電子でも、抵抗・コンデンサーをサイズつきで検索する(以前は値だけだったが、ユーザーの要望で戻した)
+    assert r.search_keyword_for("akizuki") == "10k 0603"
+    assert c.search_keyword_for("akizuki") == "0.1uF 0603"
+    assert r.search_keyword_for("digikey") == "10k 0603"
+    assert l.search_keyword_for("akizuki") == "10uH 0805"
+
+
+def test_custom_supplier():
+    from bomapp.core.suppliers import (
+        supplier_name, supplier_id_from_name, custom_supplier_ids)
+    assert supplier_id_from_name(" 共立 ") == "共立"
+    assert supplier_id_from_name("秋月電子") == "akizuki"
+    # Amazon・AliExpress・マルツは決まった発注先(大文字・小文字は区別しない)
+    assert supplier_id_from_name(" マルツ ") == "marutsu"
+    assert supplier_id_from_name("amazon") == "amazon" and supplier_id_from_name("Marutsu") == "marutsu"
+    assert supplier_name("共立") == "共立"
+    assert supplier_name("other") == "その他"
+    assert custom_supplier_ids(["", "akizuki", "共立", "Mouser", "共立", "amazon"]) == ["Mouser", "共立"]
+
+
+def test_default_suppliers_and_old_names():
+    """初期の発注先に Amazon・AliExpress・マルツ。以前名前で入れた「マルツ」なども新しいIDで読む。"""
+    from bomapp.core.suppliers import DEFAULT_SUPPLIER_IDS, supplier_name
+    assert DEFAULT_SUPPLIER_IDS == ["akizuki", "sengoku", "digikey", "amazon", "aliexpress", "marutsu"]
+    assert [supplier_name(s) for s in DEFAULT_SUPPLIER_IDS[3:]] == ["Amazon", "AliExpress", "マルツ"]
+    assert OrderInfo.from_dict({"supplier": "マルツ"}).supplier == "marutsu"
+    assert OrderInfo.from_dict({"supplier": "Amazon"}).supplier == "amazon"
+    assert OrderInfo.from_dict({"supplier": "共立"}).supplier == "共立"
+
+
+def test_edited_size():
+    line = BomLine("10k", "Resistor_SMD:R_0603_1608Metric", ["R1"], size="0603")
+    line.order.size = "1608"
+    assert line.display_size == "1608"
+    assert line.search_keyword == "10k 1608"
+
+
+def test_supplier_choices():
+    from bomapp.core.suppliers import supplier_choices
+    assert supplier_choices(["akizuki", "マルツ"], ["", "digikey", "akizuki"]) == [
+        ("", "未設定"), ("akizuki", "秋月電子"), ("マルツ", "マルツ"), ("digikey", "DigiKey")]
+
+
+def test_manual_parts(tmp_path: Path):
+    from bomapp.core.manual_parts import ManualPartsStore, manual_lines
+    from bomapp.core.grouping import rows_by_category
+    store = ManualPartsStore(tmp_path / "manual_parts.json")
+    a = store.add("a.pdf", "10k", "0603", "抵抗")
+    b = store.add("a.pdf", "ピンヘッダ", "1x40", "コネクタ")
+    store.add("a.pdf", "10k", "0603", "抵抗")
+    assert (a.ref, b.ref) == ("追加1", "追加2")
+    store.save()
+    store2 = ManualPartsStore(tmp_path / "manual_parts.json")
+    assert store2.parts_for("b.pdf") == []
+    lines = manual_lines(store2.parts_for("a.pdf"))
+    r10k = next(l for l in lines if l.value == "10k")
+    assert r10k.quantity == 2 and r10k.key == "10k|手動:0603"
+    assert r10k.search_keyword_for("akizuki") == "10k 0603"  # サイズつき
+    cats = rows_by_category([BomLine("1k", "fp", ["R1"])] + lines)
+    assert [r for r, _ in cats["抵抗"]] == ["R1", "追加1", "追加3"]  # 手で追加した部品は最後
+    assert [r for r, _ in cats["コネクタ"]] == ["追加2"]
+    assert store2.remove("a.pdf", "追加2").name == "ピンヘッダ"
+    assert store2.add("a.pdf", "x", "", "その他").ref == "追加4"
+
+
+def test_hidden_parts(tmp_path: Path):
+    from bomapp.core.manual_parts import ManualPartsStore
+    store = ManualPartsStore(tmp_path / "m.json")
+    store.hide("a.pdf", ["J1", "SW1"])
+    store.hide("a.pdf", ["J1"])  # 2回目は重ならない
+    store.save()
+    store2 = ManualPartsStore(tmp_path / "m.json")
+    assert store2.hidden_for("a.pdf") == ["J1", "SW1"]
+    assert store2.hidden_for("b.pdf") == []
+    store2.unhide("a.pdf", ["J1"])
+    assert store2.hidden_for("a.pdf") == ["SW1"]
+
+
+def test_required_suppliers():
+    from bomapp.core.suppliers import with_required_suppliers
+    assert with_required_suppliers(["sengoku"]) == ["sengoku", "akizuki", "digikey"]
+    assert with_required_suppliers(["digikey", "akizuki"]) == ["digikey", "akizuki"]
+
+
+def _doc_parts():
+    from bomapp.core.models import Part
+    return [Part("R1", "10k", "Resistor_SMD:R_0603_1608Metric"),
+            Part("R2", "10k", "Resistor_SMD:R_0603_1608Metric"),
+            Part("J1", "Conn_01x02", "Connector:X"),
+            Part("H1", "MountingHole", "MountingHole:MountingHole_3.2mm")]
+
+
+def test_project_roundtrip(tmp_path: Path):
+    from bomapp.core.project import BomDocument
+    doc = BomDocument(parts=_doc_parts(), source_pdf="C:/x/a.pdf")
+    doc.add_manual("ネジ M3", "", "その他")
+    doc.hide(["J1"])
+    db = PartsDB(tmp_path / "db.json")
+    lines, hit = doc.build_lines(True, db)
+    assert hit == 0
+    assert sorted(r for l in lines for r in l.references) == ["R1", "R2", "追加1"]  # J1非表示・H1除外
+    doc.set_row_order("R1", OrderInfo(supplier="akizuki", updated="2026-11-30T10:00:00"))
+    doc.save(tmp_path / "a.kiitems", db)
+
+    db2 = PartsDB(tmp_path / "db2.json")  # 部品DBを共有していない人が開いた場合
+    doc2 = BomDocument.load(tmp_path / "a.kiitems")
+    assert doc2.path.endswith("a.kiitems") and doc2.source_pdf == "C:/x/a.pdf"
+    assert doc2.hidden == ["J1"] and [m.ref for m in doc2.manual] == ["追加1"]
+    assert len(doc2.parts) == 4  # 取り付け穴も保存しておく(設定で表示を切り替えるため)
+    lines2, hit2 = doc2.build_lines(True, db2)
+    assert hit2 == 1
+    r10k = next(l for l in lines2 if l.value == "10k")
+    assert (r10k.order_for("R1").supplier, r10k.order_for("R2").supplier) == ("akizuki", "")
+    lines3, _ = doc2.build_lines(False, db2)
+    assert "H1" in {r for l in lines3 for r in l.references}
+
+
+def test_project_default_save_name():
+    from bomapp.core.project import BomDocument
+    assert BomDocument(source_pdf="H:/x/main基板回路図PDF.pdf").default_save_name == \
+        "新しい部品リスト.kiitems"  # PDFから作っても同じ(ユーザーの要望)
+    blank = BomDocument()
+    assert blank.default_save_name == "新しい部品リスト.kiitems"
+    assert blank.display_name == "新しい部品リスト" and blank.stem == "新しい部品リスト"
+    assert blank.display_name == "新しい部品リスト"
+    assert blank.build_lines(True, None) == ([], 0)
+
+
+def test_rows_are_independent(tmp_path: Path):
+    """名前・サイズ・発注先・品番・単価・URL・メモは、すべて行ごと。"""
+    import json
+    from bomapp.core.project import BomDocument
+    doc = BomDocument(parts=_doc_parts())
+    db = PartsDB(tmp_path / "db.json")
+    doc.set_row_order("R1", OrderInfo(name="抵抗A", supplier="akizuki", part_no="R-1",
+                                      unit_price=2, need=1))
+    doc.set_row_order("R2", OrderInfo(size="2012", supplier="digikey", unit_price=5, need=1))
+    lines, _ = doc.build_lines(True, db)
+    r = next(l for l in lines if l.value == "10k")
+    assert (r.name_for("R1"), r.name_for("R2")) == ("抵抗A", "10k")
+    assert (r.size_for("R1"), r.size_for("R2")) == ("1608", "2012")
+    assert (r.order_for("R1").supplier, r.order_for("R2").supplier) == ("akizuki", "digikey")
+    assert r.keyword_for_row("R1") == "抵抗A" and r.keyword_for_row("R2") == "10k 2012"
+    assert r.search_keyword_for("akizuki", "R2") == "10k 2012"
+
+    # 書き出し・合計では、発注情報が同じ行どうしにまとめ直す
+    groups = split_by_order(lines)
+    by_sup = {g.order.supplier: g for g in groups if g.value == "10k"}
+    assert by_sup["akizuki"].references == ["R1"] and by_sup["akizuki"].subtotal == 2
+    assert by_sup["digikey"].references == ["R2"] and by_sup["digikey"].subtotal == 5
+    doc.set_row_order("R2", OrderInfo(size="2012", supplier="akizuki", part_no="R-1",
+                                      unit_price=2, need=1))
+    lines, _ = doc.build_lines(True, db)
+    same = [g for g in split_by_order(lines) if g.value == "10k"]
+    assert len(same) == 1 and same[0].quantity == 2 and same[0].subtotal == 2  # 単価2×必要数1
+    assert same[0].display_name == "抵抗A / 10k" and same[0].display_size == "1608 / 2012"
+    # 画面の「まとめて表示」(by_name=True)では、名前・サイズが違う行は分ける
+    shown = [g for g in split_by_order(lines, by_name=True) if g.value == "10k"]
+    assert sorted(g.references for g in shown) == [["R1"], ["R2"]]
+    doc.set_row_order("R2", OrderInfo(name="抵抗A", supplier="akizuki", part_no="R-1",
+                                      unit_price=2, need=1))  # 名前・サイズもそろえる
+    lines, _ = doc.build_lines(True, db)
+    shown = [g for g in split_by_order(lines, by_name=True) if g.value == "10k"]
+    assert [g.references for g in shown] == [["R1", "R2"]]
+
+    # 保存すると、空の行も含めて全部の行を /3 で書く
+    doc.save(tmp_path / "a.kiitems", db)
+    data = json.loads((tmp_path / "a.kiitems").read_text(encoding="utf-8"))
+    assert data["schema"] == "kicad-bom-project/7"
+    assert set(data["rows"]) == {"R1", "R2", "J1", "H1"} and "orders" not in data
+    assert data["rows"]["R2"]["supplier"] == "akizuki"
+
+
+def test_export_splits_by_name_and_size(tmp_path: Path):
+    """書き出しでも、名前・サイズが違う行は別の行にする(同じなら個数をまとめる)。"""
+    from openpyxl import load_workbook
+    from bomapp.core.project import BomDocument
+    parts = _doc_parts() + [Part("R3", "10k", "Resistor_SMD:R_0603_1608Metric")]
+    doc = BomDocument(parts=parts)
+    db = PartsDB(tmp_path / "db.json")
+    for r in ("R1", "R2", "R3"):  # 3個とも同じ店・同じ品番
+        doc.set_row_order(r, OrderInfo(supplier="akizuki", part_no="R-1", unit_price=2))
+    doc.set_row_order("R3", OrderInfo(name="精密抵抗", supplier="akizuki", part_no="R-1",
+                                      unit_price=2, need=3))
+    lines, _ = doc.build_lines(True, db)
+    data = export.to_dict(lines)
+    aki = next(s for s in data["suppliers"] if s["id"] == "akizuki")
+    assert sorted((l["name"], l["need"]) for l in aki["lines"]) == [("10k", None), ("精密抵抗", 3)]
+    got = sorted((l["name"], l["quantity"]) for l in aki["lines"])
+    assert got == [("10k", 2), ("精密抵抗", 1)]
+    assert aki["total_price"] == 6  # 10k: 必要数が未入力なので 0円、精密抵抗: 2×必要数3
+    export.to_xlsx(lines, tmp_path / "a.xlsx")
+    ws = load_workbook(tmp_path / "a.xlsx")["発注_秋月電子"]
+    # 発注シートの列: 左から名前・サイズ・販売コード(秋月のみ)・個数・在庫数・必要数・単価・小計・URL・メモ・在庫
+    head = [c.value for c in ws[1]]
+    assert head == ["名前", "サイズ", "販売コード", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "URL", "メモ", "在庫"]
+    data = [r for r in ws.iter_rows(min_row=2, values_only=True) if any(v not in (None, "") for v in r)]
+    rows = sorted((r[0], r[3], r[5]) for r in data if r[0] != "合計")
+    assert rows == [("10k", 2, None), ("精密抵抗", 1, 3)]
+    assert all(r[2] == "R-1" and r[6] == 2 for r in data if r[0] != "合計")
+    last = next(r for r in data if r[0] == "合計")
+    assert last[3] == 3 and last[4] in (None, "") and last[5] == 3 and last[7] == 6  # 合計: 個数・必要数・小計
+    # 部品一覧のシートと CSV: サイズの右に部品数(同じ種類の数)・在庫数・必要数
+    ws_all = load_workbook(tmp_path / "a.xlsx")["部品一覧"]
+    assert [c.value for c in ws_all[1]][:6] == ["リファレンス", "名前", "サイズ", "部品数", "在庫数", "必要数"]
+    got = {r[0]: (r[3], r[5]) for r in ws_all.iter_rows(min_row=2, values_only=True) if r[0] in ("R1", "R3")}
+    assert got == {"R1": (3, None), "R3": (3, 3)}
+    export.to_csv(lines, tmp_path / "a.csv")
+    import csv as _csv
+    with open(tmp_path / "a.csv", encoding="utf-8-sig") as f:
+        crow = {r["リファレンス"]: r for r in _csv.DictReader(f)}
+    assert (crow["R3"]["部品数"], crow["R3"]["必要数"], crow["R1"]["必要数"]) == ("3", "3", "")
+    # 秋月電子でないシートには販売コードの列を出さない
+    doc.set_row_order("R3", OrderInfo(supplier="digikey", part_no="D-1", unit_price=5))
+    lines, _ = doc.build_lines(True, db)
+    export.to_xlsx(lines, tmp_path / "b.xlsx")
+    head_dk = [c.value for c in load_workbook(tmp_path / "b.xlsx")["発注_DigiKey"][1]]
+    assert head_dk == ["名前", "サイズ", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "URL", "メモ", "在庫"]
+
+
+def test_old_project_files(tmp_path: Path):
+    """/1・/2 のファイル: 同じ部品で共通の発注情報を、各行の最初の値として使う。"""
+    import json
+    from bomapp.core.project import BomDocument
+    key = "10k|Resistor_SMD:R_0603_1608Metric"
+    data = {"schema": "kicad-bom-project/2",
+            "parts": [{"reference": p.reference, "value": p.value, "footprint": p.footprint}
+                      for p in _doc_parts()],
+            "rows": {"R2": {"name": "", "size": "1608"}},  # /2 は名前・サイズだけ行ごと
+            "orders": {key: {"name": "共通の名前", "supplier": "akizuki",
+                             "updated": "2026-11-30T10:00:00"}}}
+    (tmp_path / "old.kiitems").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    doc = BomDocument.load(tmp_path / "old.kiitems")
+    db = PartsDB(tmp_path / "db.json")
+    lines, _ = doc.build_lines(True, db)
+    r = next(l for l in lines if l.value == "10k")
+    assert (r.name_for("R1"), r.name_for("R2")) == ("共通の名前", "10k")
+    assert (r.order_for("R1").supplier, r.order_for("R2").supplier) == ("akizuki", "akizuki")
+    assert r.size_for("R2") == "1608"
+    # /3 で保存し直すと、各行の値として残る(部品DBが変わっても変わらない)
+    doc.save(tmp_path / "new.kiitems", db)
+    db.add(DbEntry(value="10k", footprint="Resistor_SMD:R_0603_1608Metric",
+                   order=OrderInfo(supplier="digikey", updated="2099-01-01T00:00:00")))
+    lines2, _ = BomDocument.load(tmp_path / "new.kiitems").build_lines(True, db)
+    r2 = next(l for l in lines2 if l.value == "10k")
+    assert r2.order_for("R1").supplier == "akizuki"
+
+
+def test_project_newer_order_wins(tmp_path: Path):
+    from bomapp.core.project import BomDocument
+    key = "10k|Resistor_SMD:R_0603_1608Metric"
+    doc = BomDocument(parts=_doc_parts(),
+                      orders={key: OrderInfo(supplier="akizuki", updated="2026-11-30T10:00:00")})
+    db = PartsDB(tmp_path / "db.json")
+    e = db.add(DbEntry(value="10k", footprint="Resistor_SMD:R_0603_1608Metric",
+                       order=OrderInfo(supplier="digikey", updated="2026-11-30T12:00:00")))
+    assert doc.resolve_order(key, db).supplier == "digikey"   # 部品DBのほうが新しい
+    e.order.updated = "2026-11-30T09:00:00"
+    assert doc.resolve_order(key, db).supplier == "akizuki"   # ファイルのほうが新しい
+    # アプリは部品DBを自動では当てはめない(db=None で一覧を作る)
+    lines, _ = doc.build_lines(True, None)
+    assert next(l for l in lines if l.value == "10k").order_for("R1").supplier == "akizuki"
+
+
+def test_project_diff_and_bad_file(tmp_path: Path):
+    from bomapp.core.models import Part
+    from bomapp.core.project import BomDocument, NotProjectFileError
+    doc = BomDocument(parts=_doc_parts())
+    new = [Part("R1", "10k", "Resistor_SMD:R_0603_1608Metric"),
+           Part("R2", "22k", "Resistor_SMD:R_0603_1608Metric"),
+           Part("H1", "MountingHole", "MountingHole:MountingHole_3.2mm"),
+           Part("C1", "0.1uF", "Capacitor_SMD:C_0603_1608Metric")]
+    d = doc.diff_parts(new)
+    assert (d.added, d.removed, d.changed) == (["C1"], ["J1"], ["R2"])
+    (tmp_path / "x.kiitems").write_text('{"schema": "kicad-bom-partsdb/1"}', encoding="utf-8")
+    with pytest.raises(NotProjectFileError):
+        BomDocument.load(tmp_path / "x.kiitems")
+
+
+def test_compact_refs():
+    from bomapp.core.grouping import compact_refs
+    assert compact_refs(["R13", "R10", "R11", "R12", "R16", "R17"]) == "R10〜R13, R16, R17"
+    assert compact_refs(["C1", "C2"]) == "C1, C2"
+    assert compact_refs(["U1", "IC1", "U2", "U3"]) == "IC1, U1〜U3"
+    assert compact_refs(["追加1", "追加2", "追加3", "J1"]) == "J1, 追加1〜追加3"
+
+
+def test_partsdb_register_and_pick(tmp_path: Path):
+    """部品DB(/2): 同じ種類を何回登録しても別々に残る。同じ種類を上に並べる。"""
+    import json
+    line = BomLine("100k", "Resistor_SMD:R_1206_3216Metric", ["R1", "R2"], size="3216",
+                   description="Resistor", category="抵抗")
+    line.row_orders = {"R1": OrderInfo(name="チップ抵抗", supplier="akizuki", part_no="R-1",
+                                       unit_price=10, url="https://x", note="メモ"),
+                       "R2": OrderInfo(supplier="digikey", part_no="D-1")}
+    db = PartsDB(tmp_path / "db.json")
+    a = db.add(DbEntry.from_line(line, "R1"))
+    db.add(DbEntry.from_line(line, "R2"))
+    db.add(DbEntry(value="0.1uF", footprint="Capacitor_SMD:C_0603_1608Metric"))
+    db.save()
+    data = json.loads((tmp_path / "db.json").read_text(encoding="utf-8"))
+    assert data["schema"] == "kicad-bom-partsdb/2" and len(data["entries"]) == 3
+    assert "R1" not in json.dumps(data, ensure_ascii=False)  # リファレンスは登録しない
+    db2 = PartsDB(tmp_path / "db.json")
+    e = next(x for x in db2.entries if x.id == a.id)
+    assert (e.value, e.size, e.description, e.category) == ("100k", "3216", "Resistor", "抵抗")
+    assert (e.display_name, e.order.supplier, e.order.unit_price, e.order.url, e.order.note) == \
+        ("チップ抵抗", "akizuki", 10, "https://x", "メモ")
+    assert len(db2.same_kind(line.key)) == 2
+    order = [x.value for x in db2.sorted_for(line.key)]
+    assert order == ["100k", "100k", "0.1uF"]  # 同じ種類が上
+    db2.remove(a.id)
+    assert len(db2.same_kind(line.key)) == 1
+
+
+def test_partsdb_reads_v1(tmp_path: Path):
+    """以前の形式(/1)の部品DBも読める。"""
+    import json
+    (tmp_path / "db.json").write_text(json.dumps({"schema": "kicad-bom-partsdb/1", "parts": {
+        "100k|fp": {"supplier": "akizuki", "part_no": "R-1", "updated": "2026-11-30T10:00:00"},
+        "ネジ M3|手動:": {"supplier": "マルツ"}}}, ensure_ascii=False), encoding="utf-8")
+    db = PartsDB(tmp_path / "db.json")
+    got = sorted((e.value, e.footprint, e.order.supplier) for e in db.entries)
+    assert got == [("100k", "fp", "akizuki"), ("ネジ M3", "", "marutsu")]  # 名前で入れたマルツも新しいID
+    db.save()
+    assert json.loads((tmp_path / "db.json").read_text(encoding="utf-8"))["schema"] == \
+        "kicad-bom-partsdb/2"
+
+
+def test_category_and_name():
+    from bomapp.core.grouping import rows_by_category
+    lines = [BomLine("100k", "fp", ["R10", "R2"]), BomLine("1uF", "fp2", ["C1"]),
+             BomLine("ESP32", "fp3", ["U5"])]
+    cats = rows_by_category(lines)
+    assert list(cats) == ["ユニット部品(IC・モジュール)", "抵抗", "コンデンサー"]
+    assert [r for r, _ in cats["抵抗"]] == ["R2", "R10"]
+    lines[0].order.name = "抵抗 100kΩ"
+    assert lines[0].display_name == "抵抗 100kΩ"
+    assert lines[0].search_keyword == "抵抗 100kΩ"
+
+
+@pytest.mark.skipif(not PDF, reason="BOM_TEST_PDF 未指定")
+def test_real_pdf(tmp_path: Path):
+    parts = extract_parts_from_pdf(PDF)
+    refs = {p.reference for p in parts}
+    assert not any(r.startswith("#") for r in refs)
+    assert "H1" not in refs  # 取り付け穴は除外
+    lines = group_parts(parts)
+    r100k = next(l for l in lines if l.value == "100k")
+    assert r100k.quantity == 6
+    export.to_csv(lines, tmp_path / "a.csv")
+    export.to_xlsx(lines, tmp_path / "a.xlsx")
+    export.to_json(lines, tmp_path / "a.json")
+    data = json.loads((tmp_path / "a.json").read_text(encoding="utf-8"))
+    assert data["summary"]["part_count"] == len(parts)
+
+
+def test_order_need_roundtrip():
+    """必要数は行ごとに保存され、数字でないものは未入力になる。"""
+    from bomapp.core.models import OrderInfo
+    o = OrderInfo.from_dict({"need": "8"})
+    assert o.need == 8 and not o.is_empty
+    assert OrderInfo.from_dict({"need": "abc"}).need is None
+    assert OrderInfo().need is None and OrderInfo().is_empty
+    assert OrderInfo.from_dict(o.to_dict()).need == 8
+
+
+def test_subtotal_uses_need():
+    """小計は 単価×必要数。必要数が未入力なら 0 として扱う。必要数が違う行はまとめない。"""
+    from bomapp.core.models import BomLine, OrderInfo, split_by_order
+    line = BomLine("10k", "fp", ["R1", "R2", "R3"], row_orders={
+        "R1": OrderInfo(supplier="akizuki", unit_price=2, need=10),
+        "R2": OrderInfo(supplier="akizuki", unit_price=2, need=10),
+        "R3": OrderInfo(supplier="akizuki", unit_price=2)})
+    got = sorted((l.quantity, l.order.need, l.subtotal) for l in split_by_order([line]))
+    assert got == [(1, None, 0), (2, 10, 20)]
+
+
+def test_missing_fields():
+    """黄色の行の条件: 必要数・発注先・単価・URL と、秋月電子なら販売コードのどれかが未入力。"""
+    from bomapp.core.models import OrderInfo
+    full = dict(need=2, supplier="digikey", unit_price=10, url="https://x")
+    assert OrderInfo(**full).missing_fields() == []
+    assert OrderInfo().missing_fields() == ["必要数", "発注先", "単価", "URL"]
+    assert OrderInfo(**dict(full, supplier="akizuki")).missing_fields() == ["販売コード"]
+    assert OrderInfo(**dict(full, supplier="akizuki"), part_no="P-1").missing_fields() == []
+    assert OrderInfo(**dict(full, need=None)).missing_fields() == ["必要数"]
+    assert OrderInfo(**dict(full, need=0)).missing_fields() == []
+
+
+def test_out_of_stock_saved(tmp_path: Path):
+    """在庫なしの印は行ごとに保存され、部品DBへの登録には入れない。"""
+    import json
+    from bomapp.core.project import BomDocument
+    from bomapp.core.partsdb import DbEntry
+    doc = BomDocument(parts=_doc_parts())
+    doc.set_row_order("R1", OrderInfo(supplier="akizuki", out_of_stock=True))
+    doc.save(tmp_path / "s.kiitems", None)
+    data = json.loads((tmp_path / "s.kiitems").read_text(encoding="utf-8"))
+    assert data["rows"]["R1"]["out_of_stock"] is True
+    assert data["rows"]["R2"]["out_of_stock"] is False
+    lines, _ = BomDocument.load(tmp_path / "s.kiitems").build_lines(True, None)
+    r = next(l for l in lines if "R1" in l.references)
+    assert r.order_for("R1").out_of_stock and not r.order_for("R2").out_of_stock
+    assert DbEntry.from_line(r, "R1").order.out_of_stock is False
+
+
+def test_export_out_of_stock(tmp_path: Path):
+    """書き出し: 在庫なしの部品は「在庫」の列に「在庫なし」、Excel では赤字、JSON は out_of_stock。"""
+    import csv as _csv
+    from openpyxl import load_workbook
+    from bomapp.core.project import BomDocument
+    doc = BomDocument(parts=_doc_parts())
+    doc.set_row_order("R1", OrderInfo(supplier="akizuki", out_of_stock=True))
+    doc.set_row_order("R2", OrderInfo(supplier="akizuki"))
+    lines, _ = doc.build_lines(True, None)
+    export.to_xlsx(lines, tmp_path / "a.xlsx")
+    wb = load_workbook(tmp_path / "a.xlsx")
+    rows = {r[0].value: r for r in wb["部品一覧"].iter_rows(min_row=2) if r[0].value in ("R1", "R2")}
+    assert rows["R1"][-1].value == "在庫なし" and rows["R1"][0].font.color.rgb.endswith("C62828")
+    assert rows["R2"][-1].value in (None, "")
+    order = [r for r in wb["発注_秋月電子"].iter_rows(min_row=2) if r[-1].value == "在庫なし"]
+    assert len(order) == 1 and order[0][3].value == 1  # 在庫なしの R1 だけの行(個数1)
+    export.to_csv(lines, tmp_path / "a.csv")
+    with open(tmp_path / "a.csv", encoding="utf-8-sig") as f:
+        crow = {r["リファレンス"]: r for r in _csv.DictReader(f)}
+    assert (crow["R1"]["在庫"], crow["R2"]["在庫"]) == ("在庫なし", "")
+    data = export.to_dict(lines)
+    aki = next(s for s in data["suppliers"] if s["id"] == "akizuki")
+    assert sorted((l["references"], l["out_of_stock"]) for l in aki["lines"]) == \
+        [(["R1"], True), (["R2"], False)]
+
+
+def test_multiple_pdfs(tmp_path: Path):
+    """回路図PDFを複数まとめる: 2枚以上なら全部に「基板名:」を付け、同じ種類は数をまとめる。"""
+    from bomapp.core.models import Part
+    from bomapp.core.project import BomDocument, default_board_name
+    from bomapp.core.grouping import rows_by_category
+    assert default_board_name("H:/x/main基板回路図PDF.pdf") == "main基板"
+    doc = BomDocument(parts=_doc_parts(), source_pdf="C:/x/main基板回路図PDF.pdf")
+    doc.set_row_order("R1", OrderInfo(supplier="akizuki", need=4))
+    doc.hide(["J1"])
+    esc = [Part("R1", "10k", "Resistor_SMD:R_0603_1608Metric"), Part("U1", "IC", "fp")]
+    doc.add_source("C:/x/ESC.pdf", esc)
+    # 2枚になったら、1枚目の部品のキーにも基板名が付く
+    assert [s.name for s in doc.sources] == ["main基板", "ESC"]
+    assert doc.rows["main基板:R1"]["need"] == 4 and doc.hidden == ["main基板:J1"]
+    lines, _ = doc.build_lines(True, None)
+    r10k = next(l for l in lines if l.value == "10k")
+    assert r10k.references == ["ESC:R1", "main基板:R1", "main基板:R2"]
+    assert r10k.order_for("main基板:R1").need == 4
+    cats = rows_by_category(lines)
+    assert [r for r, _ in cats["抵抗"]] == ["ESC:R1", "main基板:R1", "main基板:R2"]
+    assert [r for r, _ in cats["ユニット部品(IC・モジュール)"]] == ["ESC:U1"]
+    # 保存して開き直しても同じ
+    doc.save(tmp_path / "m.kiitems", None)
+    doc2 = BomDocument.load(tmp_path / "m.kiitems")
+    assert [s.name for s in doc2.sources] == ["main基板", "ESC"]
+    assert doc2.row_order("main基板:R1", r10k.key, None).need == 4
+    # 基板名を変えるとキーも変わる。同じ名前は付けられない
+    assert doc2.rename_source(1, "main基板") == "main基板2"
+    assert doc2.rename_source(1, "ESC基板") == "ESC基板"
+    assert "ESC基板:R1" in doc2.rows
+    # 外して1枚に戻ると、基板名が外れる。外した基板の発注情報は消える
+    snap = doc2.snapshot()
+    doc2.remove_source(1)
+    assert doc2.rows["R1"]["need"] == 4 and doc2.hidden == ["J1"]
+    assert not any(r.startswith("ESC") for r in doc2.rows)
+    doc2.restore(snap)
+    assert len(doc2.sources) == 2 and "ESC基板:R1" in doc2.rows
+
+
+def test_compact_refs_with_boards():
+    """基板名つきのリファレンスは、基板ごとにまとめて基板名を1回だけ書く。"""
+    from bomapp.core.grouping import compact_refs
+    assert compact_refs(["B:R1", "A:R10", "A:R11", "A:R12", "A:U1"]) == "A:R10〜R12, U1 / B:R1"
+    assert compact_refs(["R10", "R11", "R12", "R16"]) == "R10〜R12, R16"
+
+
+def test_partsdb_old_imperial_size_is_read_as_metric(tmp_path: Path):
+    """以前の版でインチ表記(1206)で登録したチップ部品も、ミリ表記(3216)で読む。"""
+    import json
+    (tmp_path / "db.json").write_text(json.dumps({"schema": "kicad-bom-partsdb/2", "entries": [
+        {"value": "100k", "footprint": "Resistor_SMD:R_1206_3216Metric", "size": "1206"},
+        {"value": "ケーブル", "footprint": "", "size": "1m"}]}), encoding="utf-8")
+    sizes = [e.size for e in PartsDB(tmp_path / "db.json").entries]
+    assert sizes == ["3216", "1m"]  # 手で入れたサイズはそのまま
+
+
+def test_stock_is_saved_per_row_and_splits_only_on_screen(tmp_path: Path):
+    """在庫の数(stock)は行ごとに .kiitems に保存し、在庫の数が違う行は「まとめて表示」・書き出しで分ける。"""
+    from bomapp.core.project import BomDocument
+    doc = BomDocument(parts=_doc_parts())
+    doc.set_row_order("R1", OrderInfo(stock=3))
+    doc.set_row_order("R2", OrderInfo(stock=0))
+    path = tmp_path / "a.kiitems"
+    doc.save(path, None)
+    doc2 = BomDocument.load(path)
+    lines, _ = doc2.build_lines(True, None)
+    r = next(l for l in lines if l.value == "10k")
+    assert (r.order_for("R1").stock, r.order_for("R2").stock) == (3, 0)
+    assert len([g for g in split_by_order(lines, by_name=True) if g.value == "10k"]) == 2
+    assert OrderInfo.from_dict({"stock": "x"}).stock is None
+    assert not OrderInfo(stock=0).is_empty
+
+
+def test_export_stock_count(tmp_path: Path):
+    """書き出し: 在庫数の列(Excel・CSV)と JSON の "stock"。Excel では在庫数が部品数より少ないマスを赤、
+    必要数が0以外のマスを緑で塗る。"""
+    import csv as _csv
+    from openpyxl import load_workbook
+    line = BomLine("10k", "Resistor_SMD:R_0603_1608Metric", ["R1", "R2"], size="1608")
+    line.row_orders = {"R1": OrderInfo(supplier="akizuki", stock=1, need=2),
+                       "R2": OrderInfo(supplier="akizuki", stock=1, need=2)}
+    export.to_xlsx([line], tmp_path / "a.xlsx")
+    wb = load_workbook(tmp_path / "a.xlsx")
+    ws = wb["発注_秋月電子"]
+    head = [c.value for c in ws[1]]
+    row = ws[2]
+    stock, need = row[head.index("在庫数")], row[head.index("必要数")]
+    assert (row[head.index("個数")].value, stock.value, need.value) == (2, 1, 2)
+    assert stock.fill.fgColor.rgb.endswith("F8C4C4") and need.fill.fgColor.rgb.endswith("C8EBC9")
+    parts = wb["部品一覧"]
+    phead = [c.value for c in parts[1]]
+    r1 = next(r for r in parts.iter_rows(min_row=2) if r[0].value == "R1")
+    assert r1[phead.index("在庫数")].value == 1
+    export.to_csv([line], tmp_path / "a.csv")
+    with open(tmp_path / "a.csv", encoding="utf-8-sig") as f:
+        crow = {r["リファレンス"]: r for r in _csv.DictReader(f)}
+    assert crow["R1"]["在庫数"] == "1"
+    data = export.to_dict([line])
+    assert data["schema"] == "kicad-bom-orderlist/4"
+    assert data["suppliers"][0]["lines"][0]["stock"] == 1
+
+
+def test_export_order_sheet_per_board_counts(tmp_path: Path):
+    """回路図PDFが2枚以上なら、発注シートの「個数」を基板ごとの個数と「合計」に分ける(見出しは2段)。"""
+    from openpyxl import load_workbook
+    r = BomLine("10k", "Resistor_SMD:R_0603_1608Metric", ["main:R1", "sub:R1", "sub:R2"], size="1608")
+    r.row_orders = {x: OrderInfo(supplier="akizuki", part_no="R-1") for x in r.references}
+    c = BomLine("1u", "Capacitor_SMD:C_0603_1608Metric", ["power:C1"], size="1608")
+    c.row_orders = {"power:C1": OrderInfo(supplier="akizuki")}
+    export.to_xlsx([r, c], tmp_path / "a.xlsx", boards=["main", "sub", "power"])
+    ws = load_workbook(tmp_path / "a.xlsx")["発注_秋月電子"]
+    top = [x.value for x in ws[1]]
+    sub = [x.value for x in ws[2]]
+    i = top.index("個数")
+    assert top[2] == "販売コード" and sub[i:i + 4] == ["main", "sub", "power", "合計"]
+    rows = {row[0]: row for row in ws.iter_rows(min_row=3, values_only=True) if row[0]}
+    assert rows["10k"][i:i + 4] == (1, 2, None, 3)
+    assert rows["1u"][i:i + 4] == (None, None, 1, 1)
+    assert rows["合計"][i:i + 4] == (1, 2, 1, 4)
+    assert ws.freeze_panes == "A3"
+    # 1枚だけなら今までどおり(見出し1段、基板の列なし)
+    export.to_xlsx([c], tmp_path / "b.xlsx", boards=["power"])
+    head = [x.value for x in load_workbook(tmp_path / "b.xlsx")["発注_秋月電子"][1]]
+    assert "合計" not in head and head[3] == "個数"
+
+
+_AKIZUKI_PAGE = r"""<html><head>
+<script type="application/ld+json">
+{"@context":"http:\/\/schema.org\/","@type":"Product",
+ "name":"ショットキーバリアダイオード 40V1A 11EQS04","mpn":"108998",
+ "offers":{"@type":"Offer","price":150,"priceCurrency":"JPY","availability":"http:\/\/schema.org\/InStock"}}
+</script></head><body>
+<h1 class="h1 h1-goods-name block-goods-name--text">[108998]ショットキーバリアダイオード 40V1A 11EQS04</h1>
+<dl class="goods-detail-description block-goods-code"><dt>販売コード</dt><dd id="spec_goods">108998</dd></dl>
+<div class="block-goods-price--qty"><span id="spec_goods_sales_qty">1パック10本入</span></div>
+<div class="block-goods-price--price price js-enhanced-ecommerce-goods-price">
+  ￥150<span class="tax">(税込)</span></div>
+</body></html>"""
+
+
+def test_akizuki_product_page():
+    """秋月電子の商品ページから商品名・販売コード・金額(税込)を読む。JSON-LD がなくても読む。"""
+    import re
+    from bomapp.core.akizuki import parse_product_page, is_product_url
+    p = parse_product_page(_AKIZUKI_PAGE)
+    assert (p.title, p.code, p.price, p.pack, p.in_stock) == (
+        "ショットキーバリアダイオード 40V1A 11EQS04", "108998", 150.0, "1パック10本入", True)
+    no_ld = re.sub(r"<script.*?</script>", "", _AKIZUKI_PAGE, flags=re.S)
+    p = parse_product_page(no_ld)
+    assert (p.title, p.code, p.price) == ("ショットキーバリアダイオード 40V1A 11EQS04", "108998", 150.0)
+    assert is_product_url("https://akizukidenshi.com/catalog/g/g108998/")
+    assert is_product_url(" https://akizukidenshi.com/catalog/g/g108998 ")
+    assert not is_product_url("https://akizukidenshi.com/catalog/")
+    assert not is_product_url("https://example.com/catalog/g/g108998/")
+
+
+_DIGIKEY_DETAILS = {
+    "Product": {
+        "Description": {"ProductDescription": "RES 10K OHM 1% 1/10W 0603",
+                        "DetailedDescription": "10 kOhms ±1% 0.1W, 1/10W チップ抵抗 0603"},
+        "Manufacturer": {"Id": 13, "Name": "YAGEO"},
+        "ManufacturerProductNumber": "RC0603FR-0710KL",
+        "UnitPrice": 15.0,
+        "ProductUrl": "https://www.digikey.jp/ja/products/detail/yageo/RC0603FR-0710KL/727133",
+        "QuantityAvailable": 123456,
+        "ProductVariations": [
+            {"DigiKeyProductNumber": "311-10.0KHRTR-ND", "PackageType": {"Id": 1, "Name": "テープ&リール(TR)"},
+             "MinimumOrderQuantity": 5000,
+             "StandardPricing": [{"BreakQuantity": 5000, "UnitPrice": 0.5, "TotalPrice": 2500}]},
+            {"DigiKeyProductNumber": "311-10.0KHRCT-ND", "PackageType": {"Id": 2, "Name": "カットテープ(CT)"},
+             "MinimumOrderQuantity": 1,
+             "StandardPricing": [{"BreakQuantity": 1, "UnitPrice": 15, "TotalPrice": 15},
+                                 {"BreakQuantity": 10, "UnitPrice": 6.3, "TotalPrice": 63},
+                                 {"BreakQuantity": 100, "UnitPrice": 2.1, "TotalPrice": 210}]},
+        ],
+    },
+}
+
+
+def test_digikey_url_and_details():
+    """DigiKey: URL から型番を取り出し、ProductDetails の応答から商品名・品番・単価を読む。"""
+    from bomapp.core.digikey import is_digikey_url, product_number_from_url, parse_product_details
+    assert product_number_from_url(
+        "https://www.digikey.jp/ja/products/detail/yageo/RC0603FR-0710KL/727133") == "RC0603FR-0710KL"
+    assert product_number_from_url(
+        "https://www.digikey.com/en/products/detail/texas-instruments/LM358DR/555?s=abc") == "LM358DR"
+    assert product_number_from_url(
+        "https://www.digikey.com/product-detail/en/yageo/RC0603FR-0710KL/311-10.0KHRCT-ND/727133") \
+        == "311-10.0KHRCT-ND"
+    assert product_number_from_url("https://www.digikey.jp/ja/products/result?keywords=10k") == ""
+    assert is_digikey_url("https://www.digikey.jp/") and not is_digikey_url("https://akizukidenshi.com/")
+    p = parse_product_details(_DIGIKEY_DETAILS)
+    assert (p.description, p.mpn, p.manufacturer) == ("RES 10K OHM 1% 1/10W 0603", "RC0603FR-0710KL", "YAGEO")
+    assert (p.digikey_number, p.minimum_quantity, p.stock) == ("311-10.0KHRCT-ND", 1, 123456)  # 1個から買える包装
+    # 単価は買う数で変わる: 必要数に合った段の単価
+    assert p.price_for(None) == (15.0, 1)
+    assert p.price_for(9) == (15.0, 1)
+    assert p.price_for(10) == (6.3, 10)
+    assert p.price_for(250) == (2.1, 100)
+
+
+def test_digikey_client_errors(monkeypatch):
+    """DigiKey: 設定がない・401 などは、日本語の DigiKeyError にする。"""
+    import io
+    import urllib.error
+    import pytest
+    from bomapp.core import digikey
+    with pytest.raises(digikey.DigiKeyError, match="設定されていません"):
+        digikey.DigiKeyClient("", "").token()
+
+    def fake_401(req, timeout=0):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {},
+                                     io.BytesIO(b'{"ErrorMessage": "Invalid clientId"}'))
+    monkeypatch.setattr(digikey.urllib.request, "urlopen", fake_401)
+    with pytest.raises(digikey.DigiKeyError, match="401"):
+        digikey.DigiKeyClient("id", "secret").token()
+
+
+def test_supplier_from_url():
+    """URL のドメインから発注先を決める(ページは読まない)。"""
+    from bomapp.core.suppliers import supplier_from_url as f
+    assert f("https://www.amazon.co.jp/dp/B0EXAMPLE") == "amazon"
+    assert f("https://amzn.asia/d/abc") == "amazon"
+    assert f("https://ja.aliexpress.com/item/1005.html") == "aliexpress"
+    assert f("https://www.marutsu.co.jp/pc/i/12345/") == "marutsu"
+    assert f("https://www.sengoku.co.jp/mod/sgk_cart/detail.php?code=x") == "sengoku"
+    assert f("https://akizukidenshi.com/catalog/g/g108998/") == "akizuki"
+    assert f("https://www.digikey.jp/ja/products/detail/a/b/1") == "digikey"
+    assert f("https://example.com/amazon.co.jp") == "" and f("https://notamazon.com/") == ""
+    assert f("") == "" and f("メモ") == ""
+
+
+def test_old_app_folder_is_migrated(tmp_path: Path, monkeypatch):
+    """アプリの名前を KiItems に変えた: 以前のフォルダ(KiCadBOMViewer)の設定・部品DBを引き継ぐ。"""
+    import json
+    from bomapp.core.config import Settings
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    old = tmp_path / "KiCadBOMViewer"
+    old.mkdir()
+    (old / "parts_db.json").write_text('{"schema": "kicad-bom-partsdb/2", "entries": []}', encoding="utf-8")
+    (old / "settings.json").write_text(json.dumps(
+        {"db_path": str(old / "parts_db.json"), "digikey_client_id": "abc"}), encoding="utf-8")
+    s = Settings.load()
+    assert (tmp_path / "KiItems" / "settings.json").exists()
+    assert s.db_path == str(tmp_path / "KiItems" / "parts_db.json")  # 既定の場所なら新しいフォルダへ
+    assert s.digikey_client_id == "abc"
+    assert (old / "settings.json").exists()  # 以前のフォルダは消さない
+
+
+def _shared_doc(tmp_path: Path):
+    from bomapp.core.project import BomDocument
+    drive = tmp_path / "マイドライブ"
+    drive.mkdir()
+    kb = drive / "list.kiitems"
+    BomDocument(parts=[Part("R1", "10k", "fp"), Part("R2", "22k", "fp")],
+                source_pdf=str(drive / "a.pdf")).save(kb, None)
+    return kb
+
+
+def test_sync_merges_edits_and_reports_conflicts(tmp_path: Path):
+    """共有モード: 2人の編集を項目ごとに重ね、同じ項目はあとの編集を残し、上書きされた人に知らせる。"""
+    import time as _t
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession, doc_state, is_cloud_path
+    kb = _shared_doc(tmp_path)
+    assert is_cloud_path(kb) and not is_cloud_path(tmp_path / "x.kiitems")
+    a, b = BomDocument.load(kb), BomDocument.load(kb)
+    sa, sb = SyncSession(kb, "uA", "A"), SyncSession(kb, "uB", "B")
+    sa.start(a), sb.start(b)
+    a.rows["R1"]["unit_price"] = 10
+    sa.record_local(a)
+    b.rows["R1"]["need"] = 5
+    sb.record_local(b)
+    sa.poll(a), sb.poll(b)
+    assert (a.rows["R1"]["unit_price"], a.rows["R1"]["need"]) == (10, 5)
+    assert doc_state(a) == doc_state(b)
+    a.rows["R2"]["unit_price"] = 30
+    sa.record_local(a)
+    _t.sleep(0.01)
+    b.rows["R2"]["unit_price"] = 40
+    sb.record_local(b)
+    _, ca = sa.poll(a)
+    _, cb = sb.poll(b)
+    assert a.rows["R2"]["unit_price"] == b.rows["R2"]["unit_price"] == 40
+    assert [(c.who, c.what, c.mine, c.theirs) for c in ca] == [("B", "R2 の単価", 30, 40)] and cb == []
+    # 非表示・手で追加した部品・基板名も伝わり、あとから開いた人も同じ状態になる
+    a.hide(["R1"]), a.add_manual("ネジ", "M3", "その他"), a.rename_source(0, "main")
+    sa.record_local(a)
+    sb.poll(b)
+    c = BomDocument.load(kb)
+    SyncSession(kb, "uC", "C").start(c)
+    assert doc_state(a) == doc_state(b) == doc_state(c)
+
+
+def test_sync_backups(tmp_path: Path):
+    """共有モード: バックアップは新しい5個だけ残し、5分たつまで取らない。"""
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession, make_backup
+    kb = _shared_doc(tmp_path)
+    doc = BomDocument.load(kb)
+    sa = SyncSession(kb, "uA", "A")
+    sa.start(doc)
+    for _ in range(7):
+        make_backup(doc, sa.backup_dir, force=True)
+    assert len(sa.backups()) == 5
+    assert make_backup(doc, sa.backup_dir) is None  # 前のバックアップから5分たっていない
+    assert doc.path == str(kb)  # バックアップを取っても、開いているファイルは変わらない
+
+
+def test_team_settings(tmp_path: Path):
+    """チームの共有フォルダ: 部品DBを写して始め、発注先の一覧を共有する。"""
+    from bomapp.core import team
+    mine = tmp_path / "mine.json"
+    mine.write_text('{"schema": "kicad-bom-partsdb/2", "entries": [{"id": "e1", "value": "10k"}]}',
+                    encoding="utf-8")
+    t = tmp_path / "team"
+    path, copied = team.prepare_team_db(t, mine)
+    assert copied and path == t / "parts_db.json" and path.exists()
+    assert [e.id for e in PartsDB(path).entries] == ["e1"]
+    assert team.prepare_team_db(t, mine) == (path, False)  # もうあれば写さない
+    assert team.load_team_suppliers(t) is None
+    team.save_team_suppliers(t, ["akizuki", "digikey", "marutsu"])
+    assert team.load_team_suppliers(t) == ["akizuki", "digikey", "marutsu"]
+
+
+def test_sync_no_notice_for_updated_time(tmp_path: Path):
+    """共有モード: 同じ行の別の項目を2人が変えても、「更新日時」のぶつかりは知らせない。
+    同じ項目なら、その項目だけを知らせる(2台で試したとき、更新日時のお知らせも出ていた)。"""
+    import time as _t
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession
+    kb = _shared_doc(tmp_path)
+    a, b = BomDocument.load(kb), BomDocument.load(kb)
+    sa, sb = SyncSession(kb, "uA", "A"), SyncSession(kb, "uB", "B")
+    sa.start(a), sb.start(b)
+    a.rows["R1"].update(unit_price=10, updated="2026-12-02T14:59:12")
+    sa.record_local(a)
+    _t.sleep(0.01)
+    b.rows["R1"].update(note="メモ", updated="2026-12-02T14:59:13")
+    sb.record_local(b)
+    assert sa.poll(a)[1] == []  # 別の項目: 知らせない
+    _t.sleep(0.01)
+    b.rows["R1"].update(unit_price=15, updated="2026-12-02T14:59:24")
+    sb.record_local(b)
+    assert [c.what for c in sa.poll(a)[1]] == ["R1 の単価"]  # 同じ項目: その項目だけ
+
+
+def test_partsdb_shared_on_drive(tmp_path: Path):
+    """部品DB が Google ドライブにあるときは、各自のファイルにだけ書き、全員の登録を合わせて読む。
+    2人がほぼ同時に登録・削除しても、どちらも残る(1つのファイルを2人で書き換えない)。"""
+    import json
+    drive = tmp_path / "マイドライブ" / "team"
+    drive.mkdir(parents=True)
+    path = drive / "parts_db.json"
+    path.write_text(json.dumps({"schema": "kicad-bom-partsdb/2", "entries": [
+        {"id": "old1", "value": "1k"}, {"id": "old2", "value": "2k"}]}), encoding="utf-8")
+    base_before = path.read_text(encoding="utf-8")
+    a, b = PartsDB(path, "userA"), PartsDB(path, "userB")
+    assert a.shared and b.shared and not PartsDB(path).shared  # user_id がなければ今までどおり
+    assert sorted(e.id for e in a.entries) == ["old1", "old2"]
+    # 2人がほぼ同時に登録する(どちらも読んでから書く。もう一方の登録はまだ知らない)
+    a.load(); a.add(DbEntry(value="10k", id="a1")); b.load(); b.add(DbEntry(value="22k", id="b1"))
+    a.save(); b.save()
+    # 片方が、もとの部品DBの登録とほかの人の登録を消す
+    b.load(); b.remove("old1"); b.remove("a1"); b.save()
+    c = PartsDB(path, "userC")
+    assert sorted(e.id for e in c.entries) == ["b1", "old2"]
+    a.load()
+    assert sorted(e.id for e in a.entries) == ["b1", "old2"]  # 消されたものは自分の画面からも消える
+    assert path.read_text(encoding="utf-8") == base_before   # もとの部品DBは書き換えない
+    users = sorted(p.name for p in (drive / "parts_db.json_KiItems" / "users").iterdir())
+    assert users == ["userA.json", "userB.json"]
+    # Google ドライブの外なら、今までどおり1つのファイル
+    local = PartsDB(tmp_path / "local.json", "userA")
+    assert not local.shared
+    local.add(DbEntry(value="5k", id="l1")); local.save()
+    assert [e.id for e in PartsDB(tmp_path / "local.json").entries] == ["l1"]
+
+
+def test_partsdb_not_configured_at_first(tmp_path: Path, monkeypatch):
+    """アプリを入れたばかりのときは、部品DBの場所が決まっていない(登録0件・保存できない)。
+    チームのフォルダに参加すると、そこを使う(いまの部品DBがなければ、何も写さずに新しく始める)。"""
+    import pytest
+    from bomapp.core.config import Settings
+    from bomapp.core import team
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    s = Settings.load()
+    assert s.db_path == "" and s.db_setup_asked is False
+    db = PartsDB(s.db_path, "uA")
+    assert not db.configured and db.entries == [] and not db.shared
+    with pytest.raises(ValueError):
+        db.save()
+    t = tmp_path / "マイドライブ" / "team"
+    path, copied = team.prepare_team_db(t, s.db_path, "uA")
+    assert path == t / "parts_db.json" and not copied and not path.exists()
+    joined = PartsDB(path, "uA")
+    assert joined.configured and joined.shared
+    joined.add(DbEntry(value="10k", id="x1"))
+    joined.save()
+    assert [e.id for e in PartsDB(path, "uB").entries] == ["x1"]  # ほかのメンバーにも見える
+
+
+def test_first_run_opens_grouped_view(tmp_path: Path, monkeypatch):
+    """初めて起動したとき(設定ファイルがないとき)は「まとめて表示」で開く。設定があればそのとおり。"""
+    import json
+    from bomapp.core.config import Settings
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    assert Settings.load().view_grouped is True
+    p = Settings.path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"view_grouped": False}), encoding="utf-8")
+    assert Settings.load().view_grouped is False  # 「一覧で表示」にしていた人はそのまま
+
+
+def _kbom(path: Path, boards, manual=(), hidden=(), orders=None):
+    """統合のテスト用の部品リストを保存する。boards: [(基板名, PDF, [(リファレンス, 値)])]"""
+    from bomapp.core.manual_parts import ManualPart
+    from bomapp.core.project import BomDocument, PdfSource
+    doc = BomDocument(
+        sources=[PdfSource(n, pdf, [Part(r, v, "Resistor_SMD:R_0603_1608Metric") for r, v in ps])
+                 for n, pdf, ps in boards],
+        manual=[ManualPart(r, n, "", "コネクタ") for r, n in manual], hidden=list(hidden))
+    for ref, o in (orders or {}).items():
+        doc.set_row_order(ref, o)
+    doc.save(path, None)
+    return path
+
+
+def test_merge_lists(tmp_path: Path):
+    """部品リストの統合: 基板・発注情報・追加部品・非表示を引き継ぎ、もとのファイルは変えない。"""
+    from bomapp.core.merge import find_same_boards, load_for_merge, merge_documents
+    from bomapp.core.project import BomDocument
+    a = _kbom(tmp_path / "a.kiitems", [("main", "C:\\a\\main.pdf", [("R1", "1k"), ("R2", "2k")])],
+              manual=[("追加1", "ネジ")], hidden=["R2"],
+              orders={"R1": OrderInfo(supplier="akizuki", need=3), "追加1": OrderInfo(note="A")})
+    b = _kbom(tmp_path / "b.kiitems", [("main", "C:\\b\\main.pdf", [("R1", "10k")]),
+                                    ("sub", "C:\\b\\sub.pdf", [("R1", "5k")])],
+              manual=[("追加1", "線")], hidden=["sub:R1"],
+              orders={"main:R1": OrderInfo(supplier="digikey"), "追加1": OrderInfo(note="B")})
+    before = a.read_bytes(), b.read_bytes()
+    docs = [load_for_merge(p) for p in (a, b)]
+    assert find_same_boards(docs) == []  # 名前が同じだけ(main.pdf)では、同じ基板とみなさない
+    m = merge_documents(docs)
+    assert m.path == "" and [s.name for s in m.sources] == ["main", "main2", "sub"]
+    assert m.rows["main:R1"]["supplier"] == "akizuki" and m.rows["main:R1"]["need"] == 3
+    assert m.rows["main2:R1"]["supplier"] == "digikey"
+    assert [(p.ref, p.name) for p in m.manual] == [("追加1", "ネジ"), ("追加2", "線")]
+    assert m.rows["追加1"]["note"] == "A" and m.rows["追加2"]["note"] == "B"
+    assert m.hidden == ["main:R2", "sub:R1"]
+    m.save(tmp_path / "m.kiitems", None)
+    again = BomDocument.load(tmp_path / "m.kiitems")
+    assert again.rows == m.rows and again.hidden == m.hidden
+    assert (a.read_bytes(), b.read_bytes()) == before
+    assert [p.name for p in merge_documents(docs, skip_manual={0}).manual] == ["線"]
+
+
+def test_merge_same_board(tmp_path: Path):
+    """同じ基板: 使わないほうを除くと1枚(リファレンスに基板名なし)。除かなければ別の基板になる。"""
+    from bomapp.core.merge import BoardRef, find_same_boards, load_for_merge, merge_documents
+    a = _kbom(tmp_path / "a.kiitems", [("main", "G:\\共有ドライブ\\p.pdf", [("R1", "1k")])],
+              orders={"R1": OrderInfo(note="A")})
+    b = _kbom(tmp_path / "b.kiitems", [("メイン", "H:/共有ドライブ/p.pdf", [("R1", "1k"), ("R2", "2k")])],
+              orders={"R1": OrderInfo(note="B")})
+    docs = [load_for_merge(p) for p in (a, b)]
+    assert find_same_boards(docs) == [[BoardRef(0, 0), BoardRef(1, 0)]]  # ドライブの文字だけ違う
+    m = merge_documents(docs, skip={BoardRef(0, 0)})
+    assert [s.name for s in m.sources] == ["メイン"] and set(m.rows) == {"R1", "R2"}
+    assert m.rows["R1"]["note"] == "B"
+    both = merge_documents(docs)
+    assert both.rows["main:R1"]["note"] == "A" and both.rows["メイン:R1"]["note"] == "B"
+
+
+def test_merge_reads_shared_edits(tmp_path: Path):
+    """Google ドライブの部品リストは、ほかの人の編集の記録も重ねて統合する(何も書かない)。"""
+    from bomapp.core.merge import load_for_merge
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession
+    d = tmp_path / "マイドライブ"
+    d.mkdir()
+    p = _kbom(d / "a.kiitems", [("main", "", [("R1", "1k")])])
+    load_for_merge(p)
+    assert [f.name for f in d.iterdir()] == ["a.kiitems"]  # 共有のフォルダも作らない
+    doc = BomDocument.load(p)
+    s = SyncSession(p, "u1", "A")
+    s.start(doc)
+    doc.set_row_order("R1", OrderInfo(note="あとの編集"))
+    s.record_local(doc)
+    assert load_for_merge(p).rows["R1"]["note"] == "あとの編集"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows だけの機能")
+def test_file_assoc():
+    """.kiitems の関連付け: 登録・やめる。本物の設定に触れないよう、別のキーで確かめる。"""
+    import winreg
+    from bomapp.core import file_assoc as fa
+    root = r"Software\KiItemsTest"
+    try:
+        assert fa.registered_command(root) is None
+        fa.register("C:/x/icon.ico", root)
+        assert fa.registered_command(root) == fa.open_command()
+        assert fa.open_command().endswith(' "%1"')
+        fa.unregister(root)
+        assert fa.registered_command(root) is None
+        with pytest.raises(OSError):
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + "\\" + fa.PROG_ID)
+    finally:
+        for k in (r"\.kiitems\OpenWithProgids", r"\.kiitems", ""):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root + k)
+            except OSError:
+                pass
+
+
+def test_updater(tmp_path):
+    """アップデート: 版の比べ方、Releases の読み取り、SHA-256 が合わないファイルは使わない。"""
+    import hashlib
+    from bomapp.core import updater as up
+    assert up.is_newer("1.10.0", "1.9.9") and up.is_newer("v1.1.1", "1.1.0")
+    assert not up.is_newer("1.1.0", "1.1.0") and not up.is_newer("1.1", "1.1.0")
+    assert not up.is_newer("1.0.9", "1.1.0") and not up.is_newer("test-build", "1.1.0")
+
+    src = tmp_path / "src.exe"
+    src.write_bytes(b"setup" * 1000)
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    data = {"tag_name": "v1.2.0", "body": "説明", "html_url": "https://example.com/r",
+            "assets": [{"name": "other.zip", "browser_download_url": "x"},
+                       {"name": up.SETUP_NAME, "browser_download_url": src.as_uri(), "size": 5000,
+                        "digest": "sha256:" + sha}]}
+    rel = up.parse_release(data)
+    assert (rel.version, rel.size, rel.sha256, rel.installable) == ("1.2.0", 5000, sha, True)
+    out = up.download(rel, tmp_path / "d")
+    assert out.read_bytes() == src.read_bytes()
+
+    out.unlink()
+    rel.sha256 = "0" * 64
+    with pytest.raises(up.UpdateError):
+        up.download(rel, tmp_path / "d")
+    assert list((tmp_path / "d").iterdir()) == []  # 合わないファイルは残さない
+    data["assets"][1]["digest"] = None
+    assert not up.parse_release(data).installable

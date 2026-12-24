@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+build/
+dist/
+*.spec
+.venv/
+venv/
+# Claude Code の個人設定(記録しない)
+.claude/settings.local.json
+# アプリで保存した部品リスト(データなので記録しない)
+saves/
