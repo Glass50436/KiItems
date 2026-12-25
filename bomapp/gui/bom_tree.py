@@ -178,7 +178,7 @@ class BomTree(QTreeWidget):
     registerToDbRequested = Signal()      # 「この部品をデータベースに登録する」(選んでいる行)
     fillFromDbRequested = Signal()        # 「データベースから部品を登録する」(選んでいる行)
     outOfStockRequested = Signal()        # 「この部品を在庫なしとして登録する / 外す」(選んでいる行)
-    akizukiFetchRequested = Signal()      # 「URLから商品の情報を読み込む」(秋月電子・DigiKey。選んでいる行)
+    akizukiFetchRequested = Signal()      # 「URLから再度商品の情報を読み込む」(秋月電子・DigiKey。選んでいる行)
     searchRequested = Signal(str)         # 「○○で検索」(発注先ID。選んでいる行。右のパネルのボタンと同じ)
     inputUrlRequested = Signal()          # 「商品のURLを入力する」(選んでいる行)
     openUrlRequested = Signal()           # 「登録したURLを開く」(選んでいる行)
@@ -729,7 +729,7 @@ class BomTree(QTreeWidget):
         no_stock = all(line.order_for(r).out_of_stock for r in refs)
         act_stock = menu.addAction(out_of_stock_label(no_stock, len(refs)))
         # URL が秋月電子・DigiKey の商品ページなら、そこから商品名・品番・金額を読み直せる
-        act_akizuki = menu.addAction("URLから商品の情報を読み込む")
+        act_akizuki = menu.addAction("URLから再度商品の情報を読み込む")
         url = line.order_for(ref).url
         act_akizuki.setEnabled(is_product_url(url) or bool(product_number_from_url(url)))
         act_akizuki.setToolTip("秋月電子: 商品名・販売コード・金額 / DigiKey: 商品名・DigiKey 品番・単価"
@@ -744,7 +744,7 @@ class BomTree(QTreeWidget):
             label = "この部品" if len(refs) == 1 else f"この{len(refs)}個の部品"
             act_hide = menu.addAction(f"{label}({compact_refs(refs)})を非表示にする")
         for act, name in [*((a, "search") for a in act_search), (act_input_url, "url_input"),
-                          (act_url, "url_open"), (act_list, "same_kind"), (act_same, "apply_same"),
+                          (act_url, "url_open"), (act_akizuki, "refresh"), (act_list, "same_kind"), (act_same, "apply_same"),
                           (act_register, "db_register"), (act_pick, "db_pick"),
                           (act_stock, "no_stock"), (act_delete, "delete"),
                           (act_hide, "hide")]:

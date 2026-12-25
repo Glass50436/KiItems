@@ -225,15 +225,18 @@ class PickFromDbDialog(QDialog):
     部品には入れない(「この内容を入れる」「名前・サイズも入れる」は出さない)。
     save: 直した登録を書き込む関数(書けたら True)。「部品情報の編集」で使う(ユーザーの要望)。
     suppliers: 発注先の選択肢(設定の「発注先の一覧」)。
+    kind: 選んだ部品の種類。最初はこの種類に絞り込む(ユーザーの要望)。登録がない種類なら「すべて」。
     """
 
     COLS = ["値", "サイズ", "名前", "発注先", "販売コード", "単価", "登録日"]
 
     def __init__(self, db: PartsDB, key: str, target: str,
                  delete: Callable[[DbEntry], bool], parent=None, manage: bool = False,
-                 save: Callable[[DbEntry], bool] | None = None, suppliers: list[str] | None = None):
+                 save: Callable[[DbEntry], bool] | None = None, suppliers: list[str] | None = None,
+                 kind: str = ""):
         super().__init__(parent)
         self.manage = manage
+        self.kind = kind
         self.setWindowTitle("部品データベース" if manage else "データベースから部品を登録する")
         self.resize(860, 780 if manage else 740)
         self.db, self.key, self.delete = db, key, delete
@@ -346,6 +349,9 @@ class PickFromDbDialog(QDialog):
             # 検索欄で Enter を押しても、削除や「閉じる」が動かないようにする
             for b in (self.btn_delete, self.btn_edit, self.btn_discard, self.bb.button(QDialogButtonBox.Cancel)):
                 b.setAutoDefault(False)
+        self._refresh_kinds(self.db.entries)
+        if self.cb_kind.findText(kind) >= 0:
+            self.cb_kind.setCurrentText(kind)
         self.refresh()
 
     # ---- 一覧 ----
@@ -359,7 +365,8 @@ class PickFromDbDialog(QDialog):
         self.list.clear()
         same_items, others = [], []
         for e in entries:
-            if kind != ALL_KINDS and e.kind != kind:
+            # 同じ部品の登録は、見分けた種類が違っていても(「その他」など)、その部品の種類で出す
+            if kind not in (ALL_KINDS, e.kind) and not (kind == self.kind and e.key == self.key):
                 continue
             hay = " ".join([e.value, e.footprint, e.display_name, e.display_size,
                             supplier_name(e.order.supplier), e.order.part_no, e.order.product_name, e.order.note,
@@ -408,7 +415,8 @@ class PickFromDbDialog(QDialog):
 
     def _refresh_kinds(self, entries: list[DbEntry]) -> str:
         """「種類で絞り込み」の選択肢を、登録のある種類だけにする。戻り値はいまの選択。"""
-        labels = [ALL_KINDS] + [label for label, _ in self.db.by_kind(entries)]
+        found = {e.kind for e in entries} | {self.kind for e in entries if e.key == self.key}
+        labels = [ALL_KINDS] + [label for label in CATEGORY_LABELS if label in found]
         now = self.cb_kind.currentText()
         if [self.cb_kind.itemText(i) for i in range(self.cb_kind.count())] != labels:
             self.cb_kind.blockSignals(True)

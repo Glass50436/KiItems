@@ -31,7 +31,7 @@ QLoggingCategory.setFilterRules("qt.pdf.links=false")
 
 def show_in_folder(path: Path, parent=None):
     """「PDFの保存先を参照」: PDFの保存先のフォルダを開く。Windows ではエクスプローラーで
-    そのファイルを選んだ状態にする。プレビューと「PDFの一覧を表示」の両方から使う。"""
+    そのファイルを選んだ状態にする。プレビューと「PDFを編集」の両方から使う。"""
     path = Path(path)
     if not path.exists():
         QMessageBox.information(parent, "PDFの保存先を参照",

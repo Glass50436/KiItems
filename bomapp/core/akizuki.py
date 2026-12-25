@@ -39,6 +39,25 @@ class AkizukiProduct:
     in_stock: bool | None = None
 
 
+_PACK_NOTE_RE = re.compile(r"1パック[\d,]+\D{1,3}入")  # 自動で書いたメモの形
+
+
+def is_multi_pack(pack: str) -> bool:
+    """販売単位が複数個か(1パック5個入 → True、1パック1個入・1個 → False)。"""
+    return any(float(n.replace(",", "")) > 1 for n in re.findall(r"\d[\d,]*(?:\.\d+)?", pack))
+
+
+def note_with_pack(note: str, pack: str) -> str:
+    """メモに、複数個入りの販売単位(1パック5個入)を書き加える(ユーザーの要望)。
+    手で書いたメモは残し、前に読んだ商品の「1パック○個入」だけを入れ替える。販売単位が読めなければそのまま。"""
+    if not pack or (is_multi_pack(pack) and pack in note.split(" / ")):
+        return note
+    parts = [s for s in note.split(" / ") if s and not _PACK_NOTE_RE.fullmatch(s.strip())]
+    if len(parts) == len([s for s in note.split(" / ") if s]) and not is_multi_pack(pack):
+        return note
+    return " / ".join(parts + ([pack] if is_multi_pack(pack) else []))
+
+
 def is_product_url(url: str) -> bool:
     """秋月電子の商品ページのURLか(例: https://akizukidenshi.com/catalog/g/g108998/)。"""
     try:

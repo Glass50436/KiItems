@@ -30,14 +30,14 @@ from PySide6.QtWidgets import (
 
 from .. import APP_NAME, APP_VERSION, GITHUB_REPO
 from ..core import PartsDB, export
-from ..core.akizuki import AkizukiError, fetch_product, is_akizuki_url, is_product_url
+from ..core.akizuki import AkizukiError, fetch_product, is_akizuki_url, is_product_url, note_with_pack
 from ..core.digikey import DigiKeyClient, DigiKeyError, is_digikey_url, product_number_from_url
 from ..core.sync import SyncSession, is_cloud_path, make_backup, side_dir
 from ..core import file_assoc, team, updater
 from ..core.appdirs import config_dir
 from ..core.partsdb import default_db_path
 from ..core.errorlog import log_error
-from ..core.grouping import compact_refs, natural_key
+from ..core.grouping import compact_refs, natural_key, line_category
 from ..core.config import Settings
 from ..core.models import (
     BomLine, OrderInfo, Part, ORDER_FIELDS, NAME_FIELDS, split_by_order,
@@ -457,8 +457,8 @@ class MainWindow(QMainWindow):
         # ツールバーの「回路図のPDFを更新」の代わりに置く(ユーザーの要望)。
         # 別ウィンドウで、入っている回路図PDFの名前の変更・更新・削除ができる
         self.act_sources = QAction(st.standardIcon(QStyle.SP_FileDialogDetailedView),
-                                   "PDFの一覧を表示…", self)
-        self.act_sources.setIconText("PDFの一覧を表示")  # ツールバーでは「…」を付けない
+                                   "PDFを編集…", self)
+        self.act_sources.setIconText("PDFを編集")  # ツールバーでは「…」を付けない
         self.act_sources.setToolTip("部品リストに入れた回路図PDFの一覧を別のウィンドウで表示します"
                                     "(名前の変更・更新・削除ができます)")
         self.act_sources.triggered.connect(self.show_sources)
@@ -1001,7 +1001,7 @@ class MainWindow(QMainWindow):
             self.drop.setText(f"回路図PDF({len(doc.sources)}枚): {names}\n{ADD_GUIDE}")
             self.drop.setToolTip("クリックすると、回路図PDFを選んでこの部品リストに追加できます"
                                  "(いくつでも選べます)。\n入っている回路図PDFは"
-                                 "ツールバーの「PDFの一覧を表示」で確かめ、"
+                                 "ツールバーの「PDFを編集」で確かめ、"
                                  "名前の変更・更新・削除ができます")
         else:
             self.drop.setText(DROP_GUIDE)
@@ -1051,7 +1051,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "回路図PDFのプレビュー",
                 f"回路図PDFが見つかりません。\n{path}\n\n"
-                "場所が変わったときは「PDFの一覧を表示」の「更新」で選び直してください。")
+                "場所が変わったときは「PDFを編集」の「更新」で選び直してください。")
             return
         self.show_pdf_preview(path)
 
@@ -1694,7 +1694,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"「{s.name}」を部品リストから削除しました(Ctrl+Z で戻せます)", 6000)
 
     def show_sources(self):
-        """ツールバー・「ファイル」の「PDFの一覧を表示」。別ウィンドウ(開いたまま作業できる)。
+        """ツールバー・「ファイル」の「PDFを編集」。別ウィンドウ(開いたまま作業できる)。
         開いていれば前に出す。閉じると消える(WA_DeleteOnClose)ので、消えたものは使わない。"""
         if self.doc is None:
             return
@@ -1922,7 +1922,7 @@ class MainWindow(QMainWindow):
     def _akizuki_result(p) -> dict:
         price = f"{p.price:,.0f}円" if p.price is not None else "金額なし"
         pack = f"({p.pack}の値段)" if p.pack else ""
-        return {"supplier": "akizuki", "name": p.title, "part_no": p.code, "price": p.price,
+        return {"supplier": "akizuki", "name": p.title, "part_no": p.code, "price": p.price, "pack": p.pack,
                 "message": f"秋月電子から読み込みました: {p.title} / 販売コード {p.code or 'なし'} / "
                            f"{price}{pack}"}
 
@@ -1945,7 +1945,7 @@ class MainWindow(QMainWindow):
             "DigiKey の商品の情報を読み込むには、DigiKey API の Client ID と Client Secret の"
             "設定が必要です。" + NL + "いま設定しますか?" + NL + NL + f"URL: {url}" + NL
             + "(入れたURLはそのまま残っています。設定したあと、行を右クリック →"
-            "「URLから商品の情報を読み込む」で読み込めます)",
+            "「URLから再度商品の情報を読み込む」で読み込めます)",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if ans == QMessageBox.Yes:
             self.edit_digikey_settings()
@@ -1983,6 +1983,7 @@ class MainWindow(QMainWindow):
                 n.part_no = result["part_no"]
             if result["price"] is not None:
                 n.unit_price = result["price"]
+            n.note = note_with_pack(n.note, result.get("pack", ""))  # 1パック5個入 など(秋月電子)
             if n.to_dict() != before:
                 changes[r] = (before, dict(n.to_dict(), updated=now))
         if not changes:
@@ -2241,7 +2242,8 @@ class MainWindow(QMainWindow):
         self._reload_db()
         key = DbEntry.from_line(line, refs[0]).key  # 同じ種類を上に出すためのキー
         who = refs[0] if len(refs) == 1 else f"{compact_refs(refs)}({len(refs)}個)"
-        dlg = PickFromDbDialog(self.db, key, who, self._delete_db_entry, self)
+        dlg = PickFromDbDialog(self.db, key, who, self._delete_db_entry, self,
+                               kind=line_category(refs[0], line)[1])
         if not dlg.exec():
             return
         entry = dlg.selected_entry()

@@ -627,6 +627,40 @@ def test_akizuki_product_page():
     assert not is_product_url("https://example.com/catalog/g/g108998/")
 
 
+def test_akizuki_pack_note(tmp_path: Path, monkeypatch):
+    """秋月電子の複数個入りの商品は、メモに「1パック5個入」と書く。手で書いたメモは残す。"""
+    from bomapp.core.akizuki import AkizukiProduct, note_with_pack
+    assert note_with_pack("", "1パック5個入") == "1パック5個入"
+    assert note_with_pack("予備も買う", "1パック5個入") == "予備も買う / 1パック5個入"
+    assert note_with_pack("予備も買う / 1パック5個入", "1パック5個入") == "予備も買う / 1パック5個入"  # 読み直し
+    assert note_with_pack("1パック5個入 / 予備", "1パック1,000本入") == "予備 / 1パック1,000本入"  # 別の商品にした
+    assert note_with_pack("予備 / 1パック5個入", "1個") == "予備"
+    for pack in ("", "1個", "1パック1個入", "1本"):
+        assert note_with_pack("", pack) == "" and note_with_pack("a /  b", pack) == "a /  b"
+    assert note_with_pack("1パック5個入", "") == "1パック5個入"  # 読めなかったとき
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda self: None)
+    w = MainWindow()
+    r = "Resistor_SMD:R_0603_1608Metric"
+    w._set_document(BomDocument(parts=[Part("R1", "10k", r), Part("R2", "10k", r)], source_pdf="C:/x/m.pdf"), None)
+    url = "https://akizukidenshi.com/catalog/g/g108998/"
+    w.doc.set_row_order("R1", OrderInfo(url=url))
+    w.doc.set_row_order("R2", OrderInfo(url=url, note="自分のメモ"))
+    w._rebuild_lines()
+    got = w._akizuki_result(AkizukiProduct("商品", "108998", 100.0, "1パック5個入"))
+    w._on_shop_fetched((["R1", "R2"], url, "秋月電子"), got, None)
+    assert [OrderInfo.from_dict(w.doc.rows[x]).note for x in ("R1", "R2")] == ["1パック5個入", "自分のメモ / 1パック5個入"]
+    assert OrderInfo.from_dict(w.doc.rows["R1"]).unit_price == 100
+    w.undo_stack.undo()
+    assert [OrderInfo.from_dict(w.doc.rows[x]).note for x in ("R1", "R2")] == ["", "自分のメモ"]
+    w._modified = False
+
+
 _DIGIKEY_DETAILS = {
     "Product": {
         "Description": {"ProductDescription": "RES 10K OHM 1% 1/10W 0603",
@@ -1822,3 +1856,43 @@ def test_db_kinds(tmp_path: Path, monkeypatch):
     p = PickFromDbDialog(db, f"1k|{line.footprint}", "R1", lambda e: True, None)  # 部品に入れる画面
     assert heads(p)[0] == f"▼ {SAME_HEAD}(1件)" and p.selected_entry().id == "r2" and p.include_names()
     assert "▼ 抵抗(1件)" in heads(p)
+
+    def pick(key, kind):
+        return PickFromDbDialog(db, key, "R1", lambda e: True, None, kind=kind)
+    p = pick("新しい|", "抵抗")                         # 選んだ部品の種類で開く
+    assert p.cb_kind.currentText() == "抵抗" and heads(p) == ["▼ 抵抗(2件)"]
+    p.cb_kind.setCurrentText("すべて")
+    assert len(heads(p)) == 3
+    p = pick("新しい|", "ヒューズ")                     # 登録のない種類なら「すべて」
+    assert p.cb_kind.currentText() == "すべて" and len(heads(p)) == 3
+    db.add(DbEntry(value="ATA", footprint="自作:ATA", id="o"))  # 種類は「その他」と見分ける
+    p = pick("ATA|自作:ATA", "トランジスタ・FET")       # それでも、同じ部品の登録は出す
+    assert p.cb_kind.currentText() == "トランジスタ・FET" and p.selected_entry().id == "o"
+    assert heads(p) == [f"▼ {SAME_HEAD}(1件)"]
+
+
+def test_fill_from_db_kind(tmp_path: Path, monkeypatch):
+    """「データベースから部品を登録する」は、選んでいる部品の種類を渡す。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda self: None)
+    seen = []
+
+    class Fake:
+        def __init__(self, *a, kind="", **k):
+            seen.append(kind)
+
+        def exec(self):
+            return 0
+    monkeypatch.setattr(mw, "PickFromDbDialog", Fake)
+    w = mw.MainWindow()
+    monkeypatch.setattr(w, "_ensure_db", lambda: True)
+    w._set_document(BomDocument(parts=[Part("R1", "10k", "x:y"), Part("U1", "IC", "x:z")], source_pdf="C:/x/m.pdf"), None)
+    for ref in ("R1", "U1"):
+        w.tree.select_ref(ref)
+        w.fill_from_db()
+    assert seen == ["抵抗", "ユニット部品(IC・モジュール)"]
+    w._modified = False

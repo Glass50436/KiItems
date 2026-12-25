@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 
@@ -170,6 +171,23 @@ def _hide(d: _Pen):
     d.lines(_CROSS, ((4.2, 20.6), (19.8, 3.4)), halo=5)
 
 
+def _refresh(d: _Pen):
+    """更新: 時計回りに回る2本の矢印。"""
+    r = 8.4
+    box = QRectF(12 - r, 12 - r, r * 2, r * 2)
+    d.use(_ARROW, 2.2)
+    for start in (185, 5):
+        path = QPainterPath()
+        path.arcMoveTo(box, start)
+        path.arcTo(box, start, -145)
+        d.p.drawPath(path)
+        a = math.radians(start - 145)
+        x, y = 12 + r * math.cos(a), 12 - r * math.sin(a)
+        way = math.atan2(math.cos(a), math.sin(a))  # 矢印の向き(円に沿って時計回り)
+        ends = [(x - 5 * math.cos(way + t), y - 5 * math.sin(way + t)) for t in (-0.75, 0.75)]
+        d.line(ends[0], (x, y), ends[1])
+
+
 def _delete(d: _Pen):
     """ごみ箱。"""
     d.use(_LINE, 1.8)
@@ -205,6 +223,7 @@ _DRAW = {
     "zoom_out": _zoom_out,        # 虫眼鏡+「−」(表の縮小)
     "url_input": _url_input,      # 地球 + 右下に左向きの矢印
     "url_open": _url_open,        # 地球
+    "refresh": _refresh,          # 回る2本の矢印(URLから再度商品の情報を読み込む)
     "same_kind": _same_kind,      # 横線3本(同じ種類のパーツの一覧を表示)
     "apply_same": _apply_same,    # 横線3本 + 右下から中心への矢印(まとめて反映する)
     "db": _db,                    # 本(部品データベース)
