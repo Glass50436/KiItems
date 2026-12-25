@@ -1430,6 +1430,17 @@ def test_pdf_update_carries_orders():
     # サイズを読めないフットプリントどうし: 残して、確かめてもらう
     d, u, _ = _pdf_update({"R3": "10k"}, {"R3": ("10k", "R_0805")}, {"R3": "a"})
     assert u == {"R3": "a"} and d.check == ["R3"] and d.cleared == []
+    # サイズが変わっても値が同じなら、書き換えた名前だけは残す。値が変われば名前も消す
+    from bomapp.core.project import BomDocument
+    big = "Resistor_SMD:R_0805_2012Metric"
+    for url, new, name, cleared in (("a", ("10k", big), "自分の名前", ["R3"]), ("", ("10k", big), "自分の名前", []),
+                                    ("a", ("22k", chip), "", ["R3"])):
+        doc = BomDocument(parts=[Part("R3", "10k", chip)], source_pdf="C:/x/a.pdf")
+        doc.set_row_order("R3", OrderInfo(name="自分の名前", size="1608", url=url, need=1)
+                          if url else OrderInfo(name="自分の名前"))
+        d = doc.replace_source(0, [Part("R3", *new)], "C:/x/a.pdf")
+        o = doc.build_lines(True, None)[0][0].order_for("R3")
+        assert (o.name, o.url, o.size, o.need, d.cleared) == (name, "", "", None, cleared)
     # なくなった部品のものは消え、あとで同じ番号の別の部品ができても付かない
     d, u, doc = _pdf_update({"R1": "1k", "R3": "10k"}, {"R1": "1k"}, {"R3": "a"})
     assert d.removed == ["R3"] and "R3" not in doc.rows
@@ -1895,4 +1906,107 @@ def test_fill_from_db_kind(tmp_path: Path, monkeypatch):
         w.tree.select_ref(ref)
         w.fill_from_db()
     assert seen == ["抵抗", "ユニット部品(IC・モジュール)"]
+    w._modified = False
+
+
+def test_check_pdf(tmp_path: Path, monkeypatch):
+    """回路図PDFの状態: 変わっていなければ読み直さない。書きかけなら、書き換わったあとに読む。"""
+    from bomapp.core import pdf_watch
+    reads = []
+
+    def fake(path, exclude_mounting_holes=True):
+        text = Path(path).read_text()
+        reads.append(text)
+        if text == "locked":
+            raise PermissionError
+        if text == "half":
+            raise ValueError
+        return [Part(r, "1k", "") for r in text.split(",")]
+    monkeypatch.setattr(pdf_watch, "extract_parts_from_pdf", fake)
+    pdf = tmp_path / "a.pdf"
+    st = pdf_watch.check_pdf(str(pdf))
+    assert st.missing and st.folder
+    assert not pdf_watch.check_pdf(str(tmp_path / "none" / "a.pdf")).folder
+    pdf.write_text("R1")
+    a = pdf_watch.check_pdf(str(pdf), st)
+    assert [p.reference for p in a.parts] == ["R1"]
+    assert pdf_watch.check_pdf(str(pdf), a) is a and len(reads) == 1
+    pdf.write_text("half")
+    b = pdf_watch.check_pdf(str(pdf), a)
+    assert b.parts is None and not b.missing
+    assert pdf_watch.check_pdf(str(pdf), b) is b and len(reads) == 2
+    pdf.write_text("locked")                       # ほかのアプリが使用中: 毎回読み直す
+    c = pdf_watch.check_pdf(str(pdf), b)
+    assert pdf_watch.check_pdf(str(pdf), c) is c and len(reads) == 4
+    pdf.write_text("R1,R2")
+    assert len(pdf_watch.check_pdf(str(pdf), c).parts) == 2
+
+
+def test_pdf_bar(tmp_path: Path, monkeypatch):
+    """回路図PDFが書き換えられた・なくなったら帯で知らせ、「更新する」で取り込む。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])  # noqa: F841
+    from bomapp.core.pdf_watch import PdfState
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda self: None)
+    monkeypatch.setattr(mw.MainWindow, "_check_pdfs", lambda self: None)  # 別スレッドは使わない
+    monkeypatch.setattr(mw.QMessageBox, "information", lambda *a: None)
+    old = [Part("R1", "1k", "x:y"), Part("#PWR01", "GND", "")]
+    new = [Part("R1", "1k", "x:y"), Part("R2", "2k", "x:y")]
+    monkeypatch.setattr(mw, "extract_parts_from_pdf", lambda *a, **k: list(new))
+    pdf = str(tmp_path / "main.pdf")
+    w = mw.MainWindow()
+    w._set_document(BomDocument(parts=old, source_pdf=pdf), None)
+    shown = lambda: not w.pdf_bar.isHidden()  # noqa: E731
+
+    w._on_pdfs_checked({pdf: PdfState((1, 1), old)})
+    assert not shown()
+    w._on_pdfs_checked({pdf: PdfState((2, 1), old[:1])})   # 電源記号だけの違い: 知らせない
+    assert not shown()
+    w._on_pdfs_checked({pdf: PdfState((3, 1), None)})      # 書きかけ
+    assert not shown()
+    w._on_pdfs_checked({pdf: PdfState((4, 1), new)})
+    assert shown() and "増えた部品 1 個" in w.lbl_pdf_bar.text() and w.btn_pdf_update.text() == "更新する"
+    w._pdf_bar_later()
+    assert not shown()
+    w._on_pdfs_checked({pdf: PdfState((5, 1), new)})       # また書き換わった
+    assert shown()
+    w._pdf_bar_update()
+    assert not shown() and len(w.doc.sources[0].parts) == 2
+    w.undo_stack.undo()                                    # 戻しても、同じPDFは知らせない
+    assert not shown() and len(w.doc.sources[0].parts) == 2 and w.doc.sources[0].parts[1].reference == "#PWR01"
+
+    w._on_pdfs_checked({pdf: PdfState()})                  # 削除された
+    assert shown() and "見つかりません" in w.lbl_pdf_bar.text()
+    w.session = object()                                   # 共有: 別のパソコンのPDF(フォルダもない)は知らせない
+    w._on_pdfs_checked({pdf: PdfState(folder=False)})
+    assert not shown()
+    w.session = None
+    w._modified = False
+
+
+def test_update_dialog_starts_at_current_pdf(tmp_path: Path, monkeypatch):
+    """「更新…」の選ぶ画面は、その基板のいまの回路図PDFから始める。選んだPDFを取り込み、やめたら何もしない。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])  # noqa: F841
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import file_select, main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda self: None)
+    a, b = tmp_path / "a.pdf", tmp_path / "b.pdf"
+    a.touch(), b.touch()
+    doc = BomDocument(parts=[Part("R1", "1k", "x:y")], source_pdf=str(a))
+    doc.add_source(b, [Part("R1", "2k", "x:y")])
+    w = mw.MainWindow()
+    w._set_document(doc, None)
+    asked, updated, answer = [], [], [str(b)]
+    monkeypatch.setattr(file_select.QFileDialog, "getOpenFileName",
+                        lambda *args: (asked.append(args[2:]), (answer[0], ""))[1])
+    monkeypatch.setattr(w, "update_from_pdf", lambda path, i: updated.append((path, i)))
+    w.update_from_pdf_dialog(1)
+    answer[0] = ""
+    w.update_from_pdf_dialog(0)
+    assert asked == [(str(b), "回路図PDF (*.pdf)"), (str(a), "回路図PDF (*.pdf)")] and updated == [(b, 1)]
     w._modified = False

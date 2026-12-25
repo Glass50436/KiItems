@@ -42,7 +42,8 @@ from ..core.config import Settings
 from ..core.models import (
     BomLine, OrderInfo, Part, ORDER_FIELDS, NAME_FIELDS, split_by_order,
 )
-from ..core.pdf_extract import NotKicadPdfError, extract_parts_from_pdf
+from ..core.pdf_extract import NotKicadPdfError, extract_parts_from_pdf, is_bom_target
+from ..core.pdf_watch import PdfState, check_pdf
 from ..core.project import BomDocument, NotProjectFileError, PdfDiff, EXTENSION
 from ..core.suppliers import (
     SUPPLIERS, SEARCH_SUPPLIERS, DEFAULT_SUPPLIER_IDS, search_url, supplier_name, normalize_supplier,
@@ -53,6 +54,7 @@ from ..core.manual_parts import ManualPart, ManualPartsStore
 from .add_part_dialog import AddPartDialog
 from .apply_same_dialog import ApplySameDialog
 from .partsdb_dialogs import RegisterDialog, PickFromDbDialog
+from .file_select import select_file
 from .help_dialog import HelpDialog, KICAD_GUIDE_HTML, KICAD_GUIDE_TITLE
 from ..core.partsdb import DbEntry
 from .bom_tree import BomTree, out_of_stock_label, ZOOM_MAX, ZOOM_MIN
@@ -118,6 +120,11 @@ class ManualPartCommand(QUndoCommand):
 class _FetchRelay(QObject):
     """秋月電子のページ・DigiKey API を別のスレッドで読み、結果を画面のスレッドに戻す。"""
     done = Signal(object, object, object)  # (refs, url, お店の名前), 読んだ内容(dict) | None, エラーの文 | None
+
+
+class _PdfWatchRelay(QObject):
+    """回路図PDFの状態を別のスレッドで調べ、結果を画面のスレッドに戻す。"""
+    done = Signal(object)  # PDFの場所 → PdfState
 
 
 class RowOrderCommand(QUndoCommand):
@@ -376,12 +383,22 @@ class MainWindow(QMainWindow):
         self._backup_timer = QTimer(self, interval=60 * 1000)   # 1分ごとに見て、5分たっていれば取る
         self._backup_timer.timeout.connect(self._backup_tick)
 
+        # 回路図PDFが書き換えられた・なくなったことに気づく(5秒ごとに日時と大きさだけを見る)
+        self._pdf_states: dict[str, PdfState] = {}
+        self._pdf_dismissed: set[tuple] = set()  # 「あとで」にしたもの(PDFの場所, 状態の stamp)
+        self._pdf_checking = False
+        self._pdf_relay = _PdfWatchRelay(self)
+        self._pdf_relay.done.connect(self._on_pdfs_checked)
+        self._pdf_timer = QTimer(self, interval=5000)
+        self._pdf_timer.timeout.connect(self._check_pdfs)
+
         self._build_actions()
         self._build_ui()
         # 起動したときは「新しい部品リスト」と同じ画面から始める
         self._set_document(BomDocument(), None)
         self._poll_timer.start()
         self._backup_timer.start()
+        self._pdf_timer.start()
         self._update_win = None
         self._update_checking = False
         self._update_relay = UpdateRelay(self)
@@ -584,6 +601,29 @@ class MainWindow(QMainWindow):
         self.drop.clicked.connect(self._on_drop_clicked)
         self.drop.btn_guide.clicked.connect(self.show_kicad_guide)
         root.addWidget(self.drop)
+
+        # 回路図PDFが書き換えられた・見つからないときだけ出す帯(入力は止めない)
+        self.pdf_bar = QFrame()
+        self.pdf_bar.setObjectName("pdfBar")
+        self.pdf_bar.setStyleSheet("#pdfBar { background: #FFF4CE; border: 1px solid #E0C060; }"
+                                   "#pdfBar QLabel { color: #202020; }")
+        pdf_lay = QHBoxLayout(self.pdf_bar)
+        pdf_lay.setContentsMargins(10, 5, 6, 5)
+        self.lbl_pdf_bar = QLabel()
+        self.lbl_pdf_bar.setTextFormat(Qt.PlainText)
+        self.lbl_pdf_bar.setWordWrap(True)
+        self.btn_pdf_update = QPushButton()
+        self.btn_pdf_update.clicked.connect(self._pdf_bar_update)
+        self.btn_pdf_later = QPushButton("あとで")
+        self.btn_pdf_later.setToolTip("このお知らせを閉じます。PDFがまた変わったときと、"
+                                      "部品リストを開き直したときに、もう一度お知らせします")
+        self.btn_pdf_later.clicked.connect(self._pdf_bar_later)
+        pdf_lay.addWidget(self.lbl_pdf_bar, 1)
+        pdf_lay.addWidget(self.btn_pdf_update)
+        pdf_lay.addWidget(self.btn_pdf_later)
+        self.pdf_bar.hide()
+        self._pdf_bar_index: int | None = None
+        root.addWidget(self.pdf_bar)
 
         # 絞り込みバー。左端に表示の切り替え(一覧で表示 / まとめて表示)
         bar = QHBoxLayout()
@@ -988,6 +1028,98 @@ class MainWindow(QMainWindow):
         if win is not None and shiboken6.isValid(win) and win.isVisible():
             win.refresh()
 
+    # ================= 回路図PDFの書き換え・削除に気づく =================
+    def _check_pdfs(self):
+        """入っている回路図PDFの状態を、別のスレッドで調べる(終わったら _on_pdfs_checked)。
+        前に調べたときから変わっていないPDFは、中を読まない。"""
+        paths = {s.pdf for s in self.doc.sources if s.pdf} if self.doc is not None else set()
+        if self._pdf_checking or not paths:
+            return
+        self._pdf_checking = True
+        relay, prev = self._pdf_relay, dict(self._pdf_states)
+
+        def work():
+            states = {p: check_pdf(p, prev.get(p)) for p in paths}
+            try:
+                relay.done.emit(states)
+            except RuntimeError:  # 調べているあいだにウィンドウが閉じた
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_pdfs_checked(self, states: dict):
+        self._pdf_checking = False
+        self._pdf_states = states
+        self._update_pdf_bar()
+        if self.doc is not None and any(s.pdf and s.pdf not in states for s in self.doc.sources):
+            self._check_pdfs()  # 調べているあいだに、別の部品リストを開いた・PDFを追加した
+
+    def _pdf_notices(self) -> list[tuple[int, PdfDiff | None]]:
+        """知らせる回路図PDF: (何枚目か, 部品の違い。見つからないときは None)。書き換えを先に出す。
+        一覧に出ない電源記号などだけの違いや、配線だけの変更では知らせない。"""
+        holes = self.settings.exclude_mounting_holes
+        changed, missing = [], []
+        for i, s in enumerate(self.doc.sources if self.doc is not None else []):
+            st = self._pdf_states.get(s.pdf)
+            if st is None or (s.pdf, st.stamp) in self._pdf_dismissed:
+                continue
+            if st.missing:
+                # 共有の部品リストでは、ほかの人のパソコンのPDFはもともと見えない。フォルダがあるときだけ
+                if st.folder or self.session is None:
+                    missing.append((i, None))
+            elif st.parts is not None:
+                diff = self.doc.diff_parts(st.parts, i, lambda p: is_bom_target(p, holes))
+                if not diff.is_empty:
+                    changed.append((i, diff))
+        return changed + missing
+
+    def _update_pdf_bar(self):
+        notices = self._pdf_notices()
+        self.pdf_bar.setVisible(bool(notices))
+        self._pdf_bar_index = notices[0][0] if notices else None
+        if not notices:
+            return
+        i, diff = notices[0]
+        s = self.doc.sources[i]
+        name = f"{s.name}({Path(s.pdf).name})" if len(self.doc.sources) > 1 else Path(s.pdf).name
+        if diff is None:
+            text = (f"回路図PDFが見つかりません(移動・削除された可能性があります): {name}" + NL
+                    + "部品リストはこのまま使えます。場所が変わったときは、選び直してください。")
+            self.btn_pdf_update.setText("選び直す…")
+        else:
+            counts = "、".join(f"{label} {len(refs)} 個" for label, refs in (
+                ("増えた部品", diff.added), ("消えた部品", diff.removed), ("変わった部品", diff.changed)) if refs)
+            text = (f"回路図PDFが新しくなっています: {name}" + NL
+                    + f"{counts}。まだ部品リストには反映していません。")
+            self.btn_pdf_update.setText("更新する")
+        if len(notices) > 1:
+            text += f"(お知らせはほかに {len(notices) - 1} 枚あります)"
+        self.lbl_pdf_bar.setText(text)
+        self.lbl_pdf_bar.setToolTip(s.pdf)
+
+    def _pdf_bar_update(self):
+        i = self._pdf_bar_index
+        if i is None or self.doc is None or i >= len(self.doc.sources):
+            return
+        pdf = self.doc.sources[i].pdf
+        st = self._pdf_states.get(pdf)
+        if st is None or st.missing:
+            self.update_from_pdf_dialog(i)
+        else:
+            self.update_from_pdf(Path(pdf), i)
+        self._check_pdfs()
+
+    def _pdf_bar_later(self):
+        i = self._pdf_bar_index
+        if i is not None and self.doc is not None and i < len(self.doc.sources):
+            self._dismiss_pdf(self.doc.sources[i].pdf)
+        self._update_pdf_bar()
+
+    def _dismiss_pdf(self, pdf: str):
+        st = self._pdf_states.get(pdf)
+        if st is not None:
+            self._pdf_dismissed.add((pdf, st.stamp))
+
     def _update_drop_text(self):
         """上の点線の欄。回路図PDFを取り込むまでは、開くための案内。
         回路図PDFが入っている部品リストでは、入っている回路図PDF(基板)と、PDFを追加する案内
@@ -1241,6 +1373,7 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         self._edited.clear()
         self.undo_stack.clear()  # 別の部品リストの変更は戻せないようにする
+        self._pdf_dismissed.clear()  # 開き直したら、もう一度知らせる
         self._modified = False
         tree = self.tree  # 絞り込み・表示のしかたは画面の上の欄のとおり
         tree.supplier_filter = self.cb_filter.currentData()
@@ -1259,6 +1392,7 @@ class MainWindow(QMainWindow):
         self._update_share_label()
         if self.lines:
             self.tree.select_first()
+        self._check_pdfs()
 
     def _reload_db(self):
         try:
@@ -1286,6 +1420,7 @@ class MainWindow(QMainWindow):
         self._update_summary()
         self._update_detail()
         self._update_drop_text()
+        self._update_pdf_bar()
 
     # ================= 保存 =================
     def save(self) -> bool:
@@ -1549,8 +1684,8 @@ class MainWindow(QMainWindow):
                 return
         cur = self.doc.sources[index].pdf if index is not None else ""
         start = cur or self.settings.last_pdf_dir or self.settings.last_dir
-        path, _ = QFileDialog.getOpenFileName(
-            parent or self, "出し直した回路図PDFを選ぶ", start, "回路図PDF (*.pdf)")
+        # いまの回路図PDFを、一覧で選んだ状態で開く(そのまま「開く」を押せば、同じPDFを読み直せる)
+        path = select_file(parent or self, "出し直した回路図PDFを選ぶ", start, "回路図PDF", "*.pdf")
         if path:
             self.update_from_pdf(Path(path), index or 0)
 
@@ -1576,6 +1711,7 @@ class MainWindow(QMainWindow):
                 return
             before = self.doc.snapshot()
             diff = self.doc.replace_source(index, new_parts, path)
+            self._dismiss_pdf(str(path))  # Ctrl+Z で戻したときに、同じPDFをまた知らせない
             self._push_doc_state(f"回路図PDFからの更新({self.doc.sources[index].name})", before)
         self.settings.last_dir = str(path.parent)
         self.settings.last_pdf_dir = str(path.parent)
@@ -1721,7 +1857,7 @@ class MainWindow(QMainWindow):
                 rows.append(f"番号が変わった部品 {len(diff.moved)} 個(発注情報を引き継ぎました): {shown}{more}")
             if diff.cleared:
                 rows.append(f"値かサイズが変わったので、発注情報を消した部品 {len(diff.cleared)} 個: "
-                            f"{_refs_text(diff.cleared)}")
+                            f"{_refs_text(diff.cleared)}(値が同じなら、書き換えた名前は残しています)")
             if diff.changed:
                 rows.append(f"値・フットプリントが変わった部品 {len(diff.changed)} 個: "
                             f"{_refs_text(diff.changed)}")

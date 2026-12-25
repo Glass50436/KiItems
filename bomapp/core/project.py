@@ -222,7 +222,8 @@ class BomDocument:
           - 番号だけ変わった(R3 → R5、R3 と R5 の入れ替わり): 同じ種類の部品に引き継ぐ。候補が2つ以上あって
             発注情報が違うときは、番号の順に割り当てて check に入れる
           - 同じ番号で値が変わった: 消す(ユーザーの要望。前の部品の URL などで発注しないように)
-          - 同じ番号でサイズ(フットプリントから読んだもの。1608 → 2012 など)が変わった: 消す(ユーザーの要望)
+          - 同じ番号でサイズ(フットプリントから読んだもの。1608 → 2012 など)が変わった: 消す(ユーザーの要望)。
+            ただし、値は同じなので、書き換えた名前だけは残す(1.7.0、ユーザーの要望)
           - 同じ番号・値・サイズで、フットプリントだけが変わった: 残して check に入れる
             (QFN のようにピン数まで読めないものや、サイズを読めないものどうしも、ここに入る)
           - なくなった部品: 消す(あとで同じ番号の別の部品ができたときに付かないように)
@@ -268,6 +269,7 @@ class BomDocument:
                     if unsure:
                         diff.check.append(b)
         used = set(pairs.values())
+        names: dict[str, dict] = {}  # 名前だけを残す部品
         for r in sorted((r for r in old if r in new and r not in stay), key=_natural):
             if r in used or not has_info(r):
                 continue
@@ -276,6 +278,11 @@ class BomDocument:
                 pairs[r] = r
                 diff.check.append(r)
             else:
+                row, hid = info(r)
+                if r not in pairs and old[r].value == new[r].value and row["name"]:
+                    names[r] = OrderInfo(name=row["name"], updated=row["updated"]).to_dict()
+                    if not hid and OrderInfo.from_dict({**row, "name": ""}).is_empty:
+                        continue  # 書き換えていたのは名前だけ: 消したものはない
                 diff.cleared.append(r)
 
         carried = {b: info(a) for b, a in pairs.items()}  # 入れ替わりがあるので、書き換える前に全部読む
@@ -286,6 +293,7 @@ class BomDocument:
             self.rows[ref] = row
             if hid:
                 self.hide([ref])
+        self.rows.update(names)
         s.parts, s.pdf = list(parts), str(pdf_path)
 
         # 引き継いだ部品は「増えた・消えた・変わった」には出さない
@@ -470,11 +478,12 @@ class BomDocument:
         self.rows[ref] = {f: d.get(f) for f in ROW_FIELDS}
 
     # ---- 回路図のPDFを更新 ----
-    def diff_parts(self, new_parts: list[Part], index: int = 0) -> PdfDiff:
-        """その基板(index)の部品と、出し直した回路図PDFの部品の違い(一覧でのリファレンスで)。"""
+    def diff_parts(self, new_parts: list[Part], index: int = 0, target=None) -> PdfDiff:
+        """その基板(index)の部品と、出し直した回路図PDFの部品の違い(一覧でのリファレンスで)。
+        target: 比べる部品を選ぶ関数(Part → bool)。なければ、電源記号なども含めて全部。"""
         s = self.sources[index] if self.sources else PdfSource("基板")
-        old = {self.qualify(s, p.reference): p for p in s.parts}
-        new = {self.qualify(s, p.reference): p for p in new_parts}
+        old = {self.qualify(s, p.reference): p for p in s.parts if target is None or target(p)}
+        new = {self.qualify(s, p.reference): p for p in new_parts if target is None or target(p)}
         return PdfDiff(
             added=sorted(set(new) - set(old), key=_natural),
             removed=sorted(set(old) - set(new), key=_natural),
