@@ -21,6 +21,8 @@ class Settings:
     last_pdf_dir: str = ""    # 最後に回路図PDFを開いたフォルダ(上の欄をクリックしたときに使う)
     # 一覧の表示: False=「一覧で表示」、True=「まとめて表示」。初めて起動したときは「まとめて表示」(ユーザーの要望)
     view_grouped: bool = True
+    column_widths: dict[str, int] = field(default_factory=dict)  # 自分で変えた列の幅(ない列は最初の幅)
+    table_zoom: int = 100  # 表の拡大・縮小(%)
     exclude_mounting_holes: bool = True
     detail_collapsed: bool = False  # 右の「選択中の部品」パネルを折りたたんでいるか
     search_urls: dict[str, str] = field(default_factory=dict)  # 検索URLの上書き

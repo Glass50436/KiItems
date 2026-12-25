@@ -19,7 +19,7 @@ CAT_CAPACITOR = "コンデンサー"
 
 
 PARTNO_SUPPLIER = "akizuki"  # 販売コードを入力する発注先(秋月電子)
-ORDER_FIELDS = ("supplier", "part_no", "unit_price", "url", "note")  # 発注に使う項目
+ORDER_FIELDS = ("supplier", "part_no", "unit_price", "url", "product_name", "note")  # 発注に使う項目
 NAME_FIELDS = ("name", "size")                                       # 表示の項目
 
 
@@ -27,7 +27,7 @@ def split_by_order(lines: list["BomLine"], by_name: bool = False) -> list["BomLi
     """発注情報が同じ行どうしをまとめ直す(書き出し・合計・「まとめて表示」で使う)。
 
     行ごとに発注先などを変えられるので、同じ部品(値とフットプリントが同じ)でも
-    発注先・品番・単価・URL・メモが違う行は別の行にする。返す行は、order にその発注情報を持つ。
+    発注先・品番・単価・URL・商品名・メモが違う行は別の行にする。返す行は、order にその発注情報を持つ。
 
     by_name=False(書き出し・合計): 名前・サイズの違いでは分けない(まとめた行では「A / B」と
     つないで表示する)。by_name=True(画面の「まとめて表示」): 名前・サイズが違う行も分ける。
@@ -99,6 +99,7 @@ class OrderInfo:
     part_no: str = ""         # 発注先での品番(通販コード)
     url: str = ""
     unit_price: Optional[float] = None  # 円
+    product_name: str = ""    # お店の商品名(URL から読んだタイトル・説明、または手で入力)
     note: str = ""
     need: Optional[int] = None  # 必要数(手で入力する。None は未入力)
     out_of_stock: bool = False  # 「在庫なし」として登録したか(一覧で赤字にする)
@@ -156,7 +157,7 @@ class OrderInfo:
     @property
     def is_empty(self) -> bool:
         """何も入力されていないか(保存する必要がないか)。"""
-        return not (self.supplier or self.part_no or self.url or self.note or self.name
+        return not (self.supplier or self.part_no or self.url or self.product_name or self.note or self.name
                     or self.size or self.unit_price is not None
                     or self.need is not None or self.stock is not None or self.out_of_stock)
 
@@ -177,7 +178,7 @@ class BomLine:
     order: OrderInfo = field(default_factory=OrderInfo)
     category: str = ""     # 分類の見出し。空ならリファレンスから決める
     manual: bool = False   # 「+ 部品を追加」で手で追加した部品か
-    # 行(リファレンス)ごとの発注情報(名前・サイズ・発注先・品番・単価・URL・メモ)。
+    # 行(リファレンス)ごとの発注情報(名前・サイズ・発注先・品番・単価・URL・商品名・メモ)。
     # リファレンスがない場合は order(同じ部品で共通の、以前の版の発注情報)を使う。
     row_orders: dict[str, OrderInfo] = field(default_factory=dict)
 

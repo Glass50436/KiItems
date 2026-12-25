@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, Signal, QRectF, QTimer, QItemSelectionModel
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QStyledItemDelegate, QComboBox, QAbstractItemView,
-    QHeaderView, QStyle, QStyleOptionViewItem, QInputDialog, QMenu, QAbstractItemDelegate,
+    QHeaderView, QStyle, QStyleOptionViewItem, QInputDialog, QMenu, QAbstractItemDelegate, QApplication, QLabel,
 )
 
 from ..core.grouping import (
@@ -24,11 +24,11 @@ from .icons import action_icon
 # 単価の列は半角数字5桁分の幅なので、見出しは「単価」(「単価(円)」は入らない。単位は見出しの説明に出す)
 # 部品数: 同じ種類の部品の数(数えるだけ、編集できない)。在庫・必要数: 手で入力する数
 COLUMNS = ["リファレンス", "名前", "サイズ", "部品数", "在庫", "必要数", "発注先", "販売コード", "単価",
-           "URL", "メモ"]
+           "商品名", "URL", "メモ"]
 (COL_REF, COL_NAME, COL_SIZE, COL_COUNT, COL_STOCK, COL_NEED, COL_SUPPLIER, COL_PARTNO, COL_PRICE,
- COL_URL, COL_NOTE) = range(len(COLUMNS))
+ COL_PRODUCT, COL_URL, COL_NOTE) = range(len(COLUMNS))
 EDITABLE = {COL_NAME, COL_SIZE, COL_STOCK, COL_NEED, COL_SUPPLIER, COL_PARTNO, COL_PRICE, COL_URL,
-            COL_NOTE}
+            COL_PRODUCT, COL_NOTE}
 SID_ROLE = Qt.UserRole + 1  # 発注先IDを入れておく場所
 
 # 配色(ダークモードでも読めるよう、文字色も必ず指定する)
@@ -62,6 +62,15 @@ HL_ROLE = Qt.UserRole + 7
 # まとめて表示・回路図PDFが2枚以上のときのリファレンス列の幅: この文字がちょうど入る幅
 # (ユーザーが画面で指定した幅から、そのとき見えていた行の文字で決めた)
 REF_WIDTH_SAMPLE = "main:U5 / sub:U3"
+# 自分で変えた列の幅を覚えるときの名前(設定ファイルに書くので、変えない)
+WIDTH_KEYS = {COL_REF: "ref", COL_NAME: "name", COL_SIZE: "size", COL_COUNT: "count", COL_STOCK: "stock",
+              COL_NEED: "need", COL_SUPPLIER: "supplier", COL_PARTNO: "part_no", COL_PRICE: "price",
+              COL_URL: "url", COL_PRODUCT: "product_name", COL_NOTE: "note"}
+# 表の拡大・縮小(%)。100% の文字の大きさは main.py の STYLE の QTreeView と同じにする
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 50, 200, 10
+BASE_FONT_PT = 11
+MIN_COL_WIDTH = 24    # これより狭くしない(列が消えたように見えないように)
+MAX_FIT_WIDTH = 800   # 境目のダブルクリックで中身に合わせるときの、いちばん広い幅
 
 
 class BomDelegate(QStyledItemDelegate):
@@ -69,7 +78,9 @@ class BomDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         sz = super().sizeHint(option, index)
-        sz.setHeight(sz.height() + 10)  # 行の高さに余裕を持たせて読みやすく
+        view = self.parent()
+        # 行の高さに余裕を持たせて読みやすく(表の拡大・縮小に合わせる)
+        sz.setHeight(sz.height() + (view.scaled(10) if view is not None else 10))
         return sz
 
     def paint(self, painter, option, index):
@@ -172,6 +183,8 @@ class BomTree(QTreeWidget):
     inputUrlRequested = Signal()          # 「商品のURLを入力する」(選んでいる行)
     openUrlRequested = Signal()           # 「登録したURLを開く」(選んでいる行)
     sameKindListRequested = Signal(str)   # 「同じ種類のパーツの一覧を表示」(まとめて表示、リファレンス)
+    zoomChanged = Signal(int)             # 表の拡大・縮小(%)
+    columnWidthsChanged = Signal()        # 列の幅を自分で変えた・元に戻した(column_widths を保存する)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -189,6 +202,23 @@ class BomTree(QTreeWidget):
         # 部品数の左に基板ごとの部品数の列を出す(ユーザーの要望)。メインウィンドウが入れる
         self.boards: list[str] = []
         self._rebuild_pending = False
+        # 自分で変えた列の幅(_width_key → px)。ない列は最初の幅。メインウィンドウが設定のものを入れる
+        self.column_widths: dict[str, int] = {}
+        self._sizing = True  # プログラムが幅を決めているあいだは True(ドラッグと区別する)
+        self.zoom = 100      # 表の拡大・縮小(%)。変えるのは set_zoom
+        self._wheel_rest = 0
+        # 拡大・縮小したときに、表の上に少しのあいだ出す倍率
+        self.lbl_zoom = QLabel(self)
+        self.lbl_zoom.setObjectName("zoomLabel")
+        self.lbl_zoom.setStyleSheet("#zoomLabel { background: rgba(31, 41, 55, 215); color: white;"
+                                    " font-size: 15pt; font-weight: bold; border-radius: 8px;"
+                                    " padding: 8px 18px; }")
+        self.lbl_zoom.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.lbl_zoom.hide()
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(1200)
+        self._zoom_timer.timeout.connect(self.lbl_zoom.hide)
 
         self.setColumnCount(len(COLUMNS))
         self.setHeaderLabels(COLUMNS)
@@ -200,6 +230,8 @@ class BomTree(QTreeWidget):
                                         "部品数より少ないと赤くなります")
         head_item.setToolTip(COL_NEED, "必要な数。ダブルクリックで入力します(空なら未入力)。"
                                        "0以外の数を入れると緑になります")
+        head_item.setToolTip(COL_PRODUCT, "お店での商品のタイトルや説明。秋月電子・DigiKey の商品ページのURLを"
+                                          "入れると、自動で入ります(手で入力もできます)")
         head_item.setToolTip(COL_PARTNO, "秋月電子の販売コード(発注先が秋月電子のときに入力します)")
         self.setItemDelegate(BomDelegate(self))
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -221,17 +253,18 @@ class BomTree(QTreeWidget):
         self.setUniformRowHeights(True)
         self.setAlternatingRowColors(False)
         h = self.header()
-        h.setStretchLastSection(True)
+        h.setStretchLastSection(False)  # メモの幅は _fill_note で決める(ドラッグでも変えられるように)
         h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        for c, w in {COL_SIZE: 80, COL_URL: 200}.items():
-            self.setColumnWidth(c, w)
-        # リファレンス・名前・発注先・販売コード・単価の幅は、文字の大きさから計算する
-        self._fit_columns()
-        h.setSectionResizeMode(COL_NOTE, QHeaderView.Stretch)
+        # 列の幅は、Excel のように見出しの境目をドラッグして変えられる(ユーザーの要望)。
+        # 境目のダブルクリックで中身に合わせる(Qt の標準の動き。sizeHintForColumn)
+        h.sectionResized.connect(self._on_section_resized)
+        h.setContextMenuPolicy(Qt.CustomContextMenu)
+        h.customContextMenuRequested.connect(self._header_menu)
+        self._apply_widths()
         self.itemChanged.connect(self._on_item_changed)
 
     def _fit_columns(self):
-        """リファレンス列は見出しの文字「リファレンス」の幅に合わせ、
+        """最初の幅。リファレンス列は見出しの文字「リファレンス」の幅に合わせ、
         発注先列は以前(100)より日本語1文字分狭くする。
 
         文字の大きさ(11pt・見出しは太字)はアプリのスタイルシートで決まるので、
@@ -240,6 +273,9 @@ class BomTree(QTreeWidget):
         self.ensurePolished()
         h = self.header()
         h.ensurePolished()
+        self.setColumnWidth(COL_SIZE, self.scaled(80))
+        self.setColumnWidth(COL_URL, self.scaled(100))  # 狭く(ユーザーの要望。以前は200)
+        self.setColumnWidth(COL_PRODUCT, self.scaled(180))
         head = QFont(h.font())
         head.setBold(True)
         body = QFontMetrics(self.font())
@@ -248,16 +284,188 @@ class BomTree(QTreeWidget):
         ref_w = max(head_m.horizontalAdvance(COLUMNS[COL_REF]),
                     body.horizontalAdvance("追加10")) + pad
         self.setColumnWidth(COL_REF, ref_w)
-        self.setColumnWidth(COL_SUPPLIER, 100 - body.horizontalAdvance("あ"))
+        self.setColumnWidth(COL_SUPPLIER, self.scaled(100) - body.horizontalAdvance("あ"))
         # 販売コード: 見出しの文字「販売コード」の幅に合わせる(ユーザーの要望)
         self.setColumnWidth(COL_PARTNO, head_m.horizontalAdvance(COLUMNS[COL_PARTNO]) + pad)
         # 単価: 半角数字5桁分(ユーザーの要望)
         self.setColumnWidth(COL_PRICE, body.horizontalAdvance("00000") + pad)
         # 名前: 以前(230)より英語の大文字6文字分狭く(ユーザーの要望)
-        self.setColumnWidth(COL_NAME, 230 - body.horizontalAdvance("ABCDEF"))
+        self.setColumnWidth(COL_NAME, self.scaled(230) - body.horizontalAdvance("ABCDEF"))
         # 部品数・在庫・必要数: 見出しの文字の幅(在庫は「在庫」の文字幅。ユーザーの要望)
         for c in (COL_COUNT, COL_STOCK, COL_NEED):
             self.setColumnWidth(c, head_m.horizontalAdvance(COLUMNS[c]) + pad)
+
+    # ---- 表の拡大・縮小(ユーザーの要望) ----
+    def scaled(self, px: int) -> int:
+        """100% のときの長さを、いまの倍率に直す。"""
+        return round(px * self.zoom / 100)
+
+    def set_zoom(self, percent: int, show: bool = True):
+        """表の文字・行の高さ・列の幅を拡大・縮小する。show: 倍率を表の上に少しのあいだ出す。"""
+        percent = max(ZOOM_MIN, min(ZOOM_MAX, int(percent)))
+        if percent != self.zoom:
+            self.zoom = percent
+            # 100% ならアプリのスタイルシートの大きさのまま
+            self.setStyleSheet("" if percent == 100 else
+                               f"QTreeView {{ font-size: {BASE_FONT_PT * percent / 100:g}pt; }}"
+                               # 列の見出しの文字は、アプリの標準の大きさがもと
+                               f"QHeaderView {{ font-size: {QApplication.font().pointSizeF() * percent / 100:g}pt; }}")
+            self.ensurePolished()
+            bold = QFont(self.font())
+            bold.setBold(True)
+            before, self._updating = self._updating, True
+            try:  # 一覧は作り直さない(入力中のマスが消えないように)。見出しの文字だけ直す
+                for i in range(self.topLevelItemCount()):
+                    for c in range(self.columnCount()):
+                        self.topLevelItem(i).setFont(c, bold)
+            finally:
+                self._updating = before
+            self._apply_widths()
+            self.scheduleDelayedItemsLayout()
+            self.zoomChanged.emit(percent)
+        if show:
+            self._show_zoom()
+
+    def zoom_by(self, steps: int):
+        """steps 段だけ拡大(マイナスなら縮小)。"""
+        self.set_zoom(self.zoom + steps * ZOOM_STEP)
+
+    def _show_zoom(self):
+        self.lbl_zoom.setText(f"{self.zoom}%")
+        self.lbl_zoom.adjustSize()
+        area = self.viewport().geometry()
+        self.lbl_zoom.move(area.center().x() - self.lbl_zoom.width() // 2, area.top() + 16)
+        self.lbl_zoom.show()
+        self.lbl_zoom.raise_()
+        self._zoom_timer.start()
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier:
+            # ホイール1目盛り = 120。タッチパッドは細かく届くので、たまった分で1段動かす
+            self._wheel_rest += e.angleDelta().y()
+            steps = int(self._wheel_rest / 120)
+            self._wheel_rest -= steps * 120
+            if steps:
+                self.zoom_by(steps)
+            e.accept()
+            return
+        self._wheel_rest = 0
+        super().wheelEvent(e)
+
+    # ---- 列の幅を自分で変える(Excel のように。ユーザーの要望) ----
+    def _wide_ref(self) -> bool:
+        """リファレンスの列に、いくつものパーツや「基板名:R1」を書く表示か(最初の幅が違う)。"""
+        return self.grouped or any(BOARD_SEP in r for r in self._line_by_ref)
+
+    def _width_key(self, col: int) -> str:
+        """幅を覚えるときの名前。リファレンスは、1部品1行のときとそれ以外で別に覚える。"""
+        if col >= len(COLUMNS):
+            return "board:" + self.headerItem().text(col)
+        return "ref_wide" if col == COL_REF and self._wide_ref() else WIDTH_KEYS[col]
+
+    def _apply_widths(self):
+        """最初の幅にしてから、自分で変えた列はその幅にする。"""
+        self._sizing = True
+        try:
+            h = self.header()
+            self._fit_columns()
+            head = QFont(h.font())
+            head.setBold(True)
+            head_m, body = QFontMetrics(head), QFontMetrics(self.font())
+            for c in range(len(COLUMNS), self.columnCount()):  # 基板ごとの部品数
+                self.setColumnWidth(c, max(head_m.horizontalAdvance(self.headerItem().text(c)),
+                                           body.horizontalAdvance("000")) + 18)
+            if self.board_columns:
+                # まとめて表示で回路図PDFが2枚以上なら、リファレンスの列は見せない(代わりに基板ごとの部品数)。
+                # setColumnHidden で隠すと、列0に書いている分類の見出しと「+ 部品を追加」が
+                # 消えてしまうので、幅を0にして、ドラッグでも広げられないようにする
+                h.setSectionResizeMode(COL_REF, QHeaderView.Fixed)
+                h.setMinimumSectionSize(0)  # 既定の最小幅(数十px)があると0にならない
+                self.setColumnWidth(COL_REF, 0)
+            else:
+                h.setSectionResizeMode(COL_REF, QHeaderView.Interactive)
+                h.setMinimumSectionSize(MIN_COL_WIDTH)
+                if self._wide_ref():
+                    # 「main:U5 / sub:U3」がちょうど入る幅(以前は中身に合わせて最大320pxまで広げて
+                    # いたが、広すぎるのでユーザーの指定で狭めた)。入りきらない分は「…」で、
+                    # マウスを合わせると全部のパーツが出る
+                    self.setColumnWidth(COL_REF, body.horizontalAdvance(REF_WIDTH_SAMPLE) + 12)
+            for c in range(self.columnCount()):
+                w = self.column_widths.get(self._width_key(c))
+                if isinstance(w, int) and not self._is_gone(c):
+                    self.setColumnWidth(c, max(self.scaled(w), MIN_COL_WIDTH))
+        finally:
+            self._sizing = False
+        self._fill_note()
+
+    def _fill_note(self):
+        """メモの列は、自分で幅を変えていなければ、右端までの残り全部にする。"""
+        if WIDTH_KEYS[COL_NOTE] in self.column_widths:
+            return
+        head = QFont(self.header().font())
+        head.setBold(True)
+        least = QFontMetrics(head).horizontalAdvance(COLUMNS[COL_NOTE]) + 18
+        others = self.header().length() - self.columnWidth(COL_NOTE)
+        before, self._sizing = self._sizing, True
+        try:
+            self.setColumnWidth(COL_NOTE, max(self.viewport().width() - others, least))
+        finally:
+            self._sizing = before
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fill_note()
+
+    def _on_section_resized(self, col: int, _old: int, new: int):
+        if self._sizing or self._is_gone(col):
+            return
+        if new < MIN_COL_WIDTH:
+            new = MIN_COL_WIDTH
+            self._sizing = True
+            try:
+                self.setColumnWidth(col, new)
+            finally:
+                self._sizing = False
+        self.column_widths[self._width_key(col)] = round(new * 100 / self.zoom)  # 100% のときの幅で覚える
+        self._fill_note()
+        self.columnWidthsChanged.emit()
+
+    def sizeHintForColumn(self, col: int) -> int:
+        """中身に合わせた幅。分類の見出しと「+ 部品を追加」は、列をまたいで書いているので数えない。"""
+        opt = QStyleOptionViewItem()
+        self.initViewItemOption(opt)
+        width = 0
+        for i in range(self.topLevelItemCount()):
+            top = self.topLevelItem(i)
+            for j in range(top.childCount()):
+                item = top.child(j)
+                if not item.data(0, ADD_ROLE):
+                    width = max(width, self.itemDelegate().sizeHint(opt, self.indexFromItem(item, col)).width())
+        return min(width + 4, self.scaled(MAX_FIT_WIDTH)) if width else -1
+
+    def reset_column_widths(self, col: int | None = None):
+        """列の幅を最初の幅に戻す(None なら全部)。"""
+        if col is None:
+            self.column_widths.clear()
+        else:
+            self.column_widths.pop(self._width_key(col), None)
+        self._apply_widths()
+        self.columnWidthsChanged.emit()
+
+    def _header_menu(self, pos):
+        """見出しの右クリック: 列の幅。"""
+        h = self.header()
+        col = h.logicalIndexAt(pos)
+        menu = QMenu(self)
+        if col >= 0 and not self._is_gone(col):
+            name = self.headerItem().text(col)
+            menu.addAction(f"「{name}」の幅を中身に合わせる", lambda: self.resizeColumnToContents(col))
+            act = menu.addAction(f"「{name}」の幅を元に戻す", lambda: self.reset_column_widths(col))
+            act.setEnabled(self._width_key(col) in self.column_widths)
+            menu.addSeparator()
+        act = menu.addAction("すべての列の幅を元に戻す", self.reset_column_widths)
+        act.setEnabled(bool(self.column_widths))
+        menu.exec(h.mapToGlobal(pos))
 
     # ---- データの設定・絞り込み ----
     def set_lines(self, lines: list[BomLine]):
@@ -309,7 +517,7 @@ class BomTree(QTreeWidget):
                 continue
             if self.text_filter:
                 hay = " ".join([ref, line.name_for(ref), line.value, line.footprint,
-                                o.part_no, o.note]).lower()
+                                o.part_no, o.product_name, o.note]).lower()
                 if self.text_filter not in hay:
                     continue
             return True
@@ -318,7 +526,7 @@ class BomTree(QTreeWidget):
     def _entries_by_category(self) -> dict[str, list[tuple[list[str], BomLine]]]:
         """分類ごとの行: [(その行のリファレンス, 行のデータ), ...]
 
-        一覧で表示: 1部品1行。まとめて表示: 同じ種類で、発注情報(発注先・販売コード・単価・URL・メモ)
+        一覧で表示: 1部品1行。まとめて表示: 同じ種類で、発注情報(発注先・販売コード・単価・商品名・URL・メモ)
         も名前・サイズも同じパーツを1行にまとめる(名前・サイズが違えば別の行。ユーザーの要望)。
         """
         out: dict[str, list[tuple[list[str], BomLine]]] = {}
@@ -352,10 +560,6 @@ class BomTree(QTreeWidget):
         self.setColumnCount(len(COLUMNS) + len(boards))
         h = self.header()
         head_item = self.headerItem()
-        head = QFont(h.font())
-        head.setBold(True)
-        head_m = QFontMetrics(head)
-        body = QFontMetrics(self.font())
         # いったん全部うしろに寄せてから、順に部品数の左へ動かす(何回作り直しても同じ並びになる)
         for k in range(len(boards)):
             h.moveSection(h.visualIndex(self._board_col(k)), h.count() - 1)
@@ -364,7 +568,6 @@ class BomTree(QTreeWidget):
             h.moveSection(h.visualIndex(c), h.visualIndex(COL_COUNT))
             head_item.setText(c, b)
             head_item.setToolTip(c, f"基板「{b}」で使う部品の数")
-            self.setColumnWidth(c, max(head_m.horizontalAdvance(b), body.horizontalAdvance("000")) + 18)
 
     def _visible_col(self) -> int:
         """選んでいる列。見えない列(リファレンスを幅0にしたときなど)なら名前の列。"""
@@ -379,6 +582,7 @@ class BomTree(QTreeWidget):
         """一覧を作り直す。選んでいた部品と、スクロール位置はそのまま残す。"""
         current = self.current_ref()
         current_col = max(self.currentColumn(), 0)
+        self._sizing = True  # 列を足す・隠すあいだの幅の変化は、覚えない(_apply_widths で戻す)
         self._setup_board_columns()
         if self._is_gone(current_col) or current_col >= self.columnCount():
             current_col = COL_NAME
@@ -433,31 +637,11 @@ class BomTree(QTreeWidget):
             # 選んでいたマス(列)もそのまま(続けてキーボードで入力できるように)
             self.setCurrentItem(to_select, current_col,
                                 QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
-        self._restore_scroll(scroll)
         # 部品数・在庫・必要数の列は「まとめて表示」のときだけ出す(ユーザーの要望)
         for c in (COL_COUNT, COL_STOCK, COL_NEED):
             self.setColumnHidden(c, not self.grouped)
-        # まとめて表示・回路図PDFが2枚以上(「基板名:R1」)のときは、
-        # 「main:U5 / sub:U3」がちょうど入る幅にする(以前は中身に合わせて最大320pxまで
-        # 広げていたが、広すぎるのでユーザーの指定で狭めた)。入りきらない分は「…」で、
-        # マウスを合わせると全部のパーツが出る。文字の大きさから計算する(画面の拡大率に合うように)
-        h = self.header()
-        if self.board_columns:
-            # まとめて表示で回路図PDFが2枚以上なら、リファレンスの列は見せない(代わりに基板ごとの部品数)。
-            # setColumnHidden で隠すと、列0に書いている分類の見出しと「+ 部品を追加」が
-            # 消えてしまうので、幅を0にして、ドラッグでも広げられないようにする
-            h.setSectionResizeMode(COL_REF, QHeaderView.Fixed)
-            h.setMinimumSectionSize(0)  # 既定の最小幅(数十px)があると0にならない
-            self.setColumnWidth(COL_REF, 0)
-        elif self.grouped or any(":" in r for r in self._line_by_ref):
-            h.setSectionResizeMode(COL_REF, QHeaderView.Interactive)
-            h.setMinimumSectionSize(-1)  # 既定に戻す
-            body = QFontMetrics(self.font())
-            self.setColumnWidth(COL_REF, body.horizontalAdvance(REF_WIDTH_SAMPLE) + 12)
-        else:
-            h.setSectionResizeMode(COL_REF, QHeaderView.Interactive)
-            h.setMinimumSectionSize(-1)
-            self._fit_columns()
+        self._apply_widths()
+        self._restore_scroll(scroll)  # 幅が決まってから戻す(横の位置のため)
 
     def _restore_scroll(self, scroll: tuple[int, int]):
         """スクロール位置を戻す。
@@ -615,6 +799,7 @@ class BomTree(QTreeWidget):
             COL_PARTNO: o.part_no if o.supplier == PARTNO_SUPPLIER else "-",
             COL_PRICE: "" if o.unit_price is None else f"{o.unit_price:g}",
             COL_URL: o.url,
+            COL_PRODUCT: o.product_name,
             COL_NOTE: o.note,
         }
         if self.board_columns:  # 基板ごとの部品数(0 なら空欄)
@@ -673,6 +858,7 @@ class BomTree(QTreeWidget):
             for c in values:  # 文字を全部赤にする(「-」などの薄い文字も)
                 item.setForeground(c, red)
         item.setToolTip(COL_NAME, tip)
+        item.setToolTip(COL_PRODUCT, o.product_name)  # 長いことが多いので、マウスを合わせると全部出す
         if len(refs) > 1:
             same = (f"この行のパーツ({len(refs)}個): {', '.join(refs)}\n"
                     "(この行で入力すると、ここにあるパーツ全部に入ります)")
@@ -732,6 +918,8 @@ class BomTree(QTreeWidget):
                 o.part_no = text
             elif col == COL_URL:
                 o.url = text
+            elif col == COL_PRODUCT:
+                o.product_name = text
             elif col == COL_NOTE:
                 o.note = text
             elif col == COL_PRICE:

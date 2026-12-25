@@ -116,7 +116,7 @@ def _key(op: dict) -> tuple:
 
 
 FIELD_LABELS = {"updated": "更新日時", "name": "名前", "size": "サイズ", "supplier": "発注先", "part_no": "品番",
-                "unit_price": "単価", "url": "URL", "note": "メモ", "need": "必要数",
+                "unit_price": "単価", "url": "URL", "product_name": "商品名", "note": "メモ", "need": "必要数",
                 "stock": "在庫", "out_of_stock": "在庫なし"}
 
 

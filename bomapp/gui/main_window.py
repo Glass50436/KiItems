@@ -18,7 +18,7 @@ from pathlib import Path
 import shiboken6
 from PySide6.QtCore import Qt, QSize, QUrl, QPointF, Signal, QObject, QTimer
 from PySide6.QtGui import (
-    QAction, QDesktopServices, QKeySequence, QUndoCommand, QUndoStack,
+    QAction, QDesktopServices, QKeySequence, QShortcut, QUndoCommand, QUndoStack,
     QIcon, QPixmap, QPainter, QPen, QColor, QPalette, QFont,
 )
 from PySide6.QtWidgets import (
@@ -55,7 +55,7 @@ from .apply_same_dialog import ApplySameDialog
 from .partsdb_dialogs import RegisterDialog, PickFromDbDialog
 from .help_dialog import HelpDialog, KICAD_GUIDE_HTML, KICAD_GUIDE_TITLE
 from ..core.partsdb import DbEntry
-from .bom_tree import BomTree, out_of_stock_label
+from .bom_tree import BomTree, out_of_stock_label, ZOOM_MAX, ZOOM_MIN
 from .supplier_dialog import SupplierListDialog
 from .hidden_dialog import HiddenPartsDialog
 from .pdf_preview import PdfPreviewWindow
@@ -206,7 +206,7 @@ def arrow_icon(left: bool) -> QIcon:
 
 
 FIELD_LABELS = {"name": "名前", "size": "サイズ", "supplier": "発注先", "part_no": "販売コード",
-                "unit_price": "単価", "url": "URL", "note": "メモ", "need": "必要数",
+                "unit_price": "単価", "product_name": "商品名", "url": "URL", "note": "メモ", "need": "必要数",
                 "stock": "在庫", "out_of_stock": "在庫なし"}
 
 
@@ -591,7 +591,7 @@ class MainWindow(QMainWindow):
         self.btn_list_view.setToolTip("1つの部品を1行で表示します。入力した内容は、その行だけに入ります")
         self.btn_group_view = QPushButton("まとめて表示")
         self.btn_group_view.setToolTip(
-            "同じ種類の部品(値とフットプリントが同じで、名前・サイズ・発注先・販売コード・単価・URL・メモも"
+            "同じ種類の部品(値とフットプリントが同じで、名前・サイズ・発注先・販売コード・単価・商品名・URL・メモも"
             "同じもの)を1行にまとめて表示します。\nまとめた行で入力すると、その行の部品全部に入ります")
         self.view_buttons = QButtonGroup(self)
         self.view_buttons.setExclusive(True)
@@ -638,6 +638,22 @@ class MainWindow(QMainWindow):
         self.ed_search.setClearButtonEnabled(True)
         self.ed_search.textChanged.connect(lambda t: self.tree.set_text_filter(t))
         bar.addWidget(self.ed_search, 1)
+        # 表の拡大・縮小(ユーザーの要望。絵柄と並びもユーザーの指定)
+        self.btn_zoom_in, self.btn_zoom_out = QToolButton(), QToolButton()
+        zoom_bar = QHBoxLayout()
+        zoom_bar.setSpacing(2)
+        for b, icon, text, key, step in (
+                (self.btn_zoom_in, "zoom_in", "表を拡大", "Ctrl+マウスホイールの上", 1),
+                (self.btn_zoom_out, "zoom_out", "表を縮小", "Ctrl+マウスホイールの下", -1)):
+            b.setIcon(action_icon(icon, padded=False))
+            b.setIconSize(QSize(22, 22))
+            b.setAutoRaise(True)
+            b.setToolTip(f"{text}します({key})。Ctrl+0 で 100% に戻ります")
+            b.setAccessibleName(text)
+            b.clicked.connect(lambda _=False, s=step: self.tree.zoom_by(s))
+            zoom_bar.addWidget(b)
+        bar.addLayout(zoom_bar)
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.tree.set_zoom(100))
         root.addLayout(bar)
 
         # 前回の表示のしかた(一覧で表示 / まとめて表示)
@@ -646,6 +662,18 @@ class MainWindow(QMainWindow):
         # 一覧 + 右側の詳細パネル
         self.tree = tree = BomTree(self)
         tree.grouped = bool(self.settings.view_grouped)
+        # 自分で変えた列の幅。ドラッグ中に何度も書かないよう、止まってから設定に保存する
+        if not isinstance(self.settings.column_widths, dict):
+            self.settings.column_widths = {}
+        tree.column_widths = self.settings.column_widths
+        self._width_timer = QTimer(self)
+        self._width_timer.setSingleShot(True)
+        self._width_timer.setInterval(500)
+        self._width_timer.timeout.connect(self.settings.save)
+        tree.columnWidthsChanged.connect(self._width_timer.start)
+        tree.zoomChanged.connect(self._on_zoom_changed)
+        zoom = self.settings.table_zoom
+        tree.set_zoom(zoom if isinstance(zoom, int) else 100, show=False)
         tree.rowsEdited.connect(self._on_rows_edited)
         tree.applySameRequested.connect(self.apply_to_same_parts)
         tree.editRejected.connect(lambda msg: QMessageBox.warning(self, "入力エラー", msg))
@@ -878,7 +906,7 @@ class MainWindow(QMainWindow):
         # 一覧で表示: 選んだ行の発注情報を、同じ種類のパーツ(値とフットプリントが同じ)に入れる。
         # まとめて表示: 同じ種類のパーツの一覧を別ウィンドウで出す(同じ位置のボタン。_set_same_button)
         self.btn_same = QPushButton("同じ種類のパーツにまとめて反映する")
-        self.btn_same.setToolTip("この行の発注先・販売コード・単価・URL・メモを、"
+        self.btn_same.setToolTip("この行の発注先・販売コード・単価・商品名・URL・メモを、"
                                  "同じ種類のパーツにも入れます(入れる前に確認します)")
         self.btn_same.clicked.connect(self._on_same_button)
         lay.addSpacing(GROUP_GAP)
@@ -1331,8 +1359,18 @@ class MainWindow(QMainWindow):
             return self.save()
         return clicked is b_discard
 
+    def _on_zoom_changed(self, percent: int):
+        """表の拡大・縮小: ボタンが押せるかを合わせ、設定に覚える。"""
+        self.btn_zoom_in.setEnabled(percent < ZOOM_MAX)
+        self.btn_zoom_out.setEnabled(percent > ZOOM_MIN)
+        self.settings.table_zoom = percent
+        self._width_timer.start()
+
     def closeEvent(self, e):
         if self.maybe_save():
+            if self._width_timer.isActive():
+                self._width_timer.stop()
+                self.settings.save()
             self._end_session()
             e.accept()
         else:
@@ -1917,10 +1955,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{site}: {error}", 10000)
         QMessageBox.warning(self, f"{site}から読み込めませんでした",
                             f"{error}{NL}{NL}URL: {url}{NL}{NL}"
-                            "(入れたURLはそのまま残っています。名前・品番・単価は変えていません)")
+                            "(入れたURLはそのまま残っています。商品名・品番・単価は変えていません)")
 
     def _on_shop_fetched(self, job, result, error):
-        """読んだ名前・品番・単価を、その行に入れる(発注先もそのお店に)。Ctrl+Z で戻せる。"""
+        """読んだ商品名・品番・単価を、その行に入れる(発注先もそのお店に)。Ctrl+Z で戻せる。"""
         refs, url, site = job
         if error:
             self._shop_failed(site, url, error)
@@ -1939,8 +1977,8 @@ class MainWindow(QMainWindow):
             before = o.to_dict()
             n = o.copy()
             n.supplier = result["supplier"]
-            if result["name"]:
-                n.name = result["name"]
+            if result["name"]:  # 「名前」は変えずに、「商品名」に入れる(ユーザーの要望)
+                n.product_name = result["name"]
             if result["part_no"]:
                 n.part_no = result["part_no"]
             if result["price"] is not None:
@@ -2468,7 +2506,7 @@ class MainWindow(QMainWindow):
         else:
             icon = "apply_same"
             b.setText("同じ種類のパーツにまとめて反映する")
-            b.setToolTip("この行の発注先・販売コード・単価・URL・メモを、"
+            b.setToolTip("この行の発注先・販売コード・単価・商品名・URL・メモを、"
                          "同じ種類のパーツにも入れます(入れる前に確認します)")
             b.setEnabled(usable)
         b.setIcon(action_icon(icon))

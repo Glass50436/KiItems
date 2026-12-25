@@ -70,6 +70,19 @@ def _search(d: _Pen):
     d.line((15.4, 15.4), (21, 21))
 
 
+def _zoom_out(d: _Pen):
+    """虫眼鏡の中に「−」(縮小)。"""
+    _search(d)
+    d.use(_LINE, 1.8)
+    d.line((7, 10), (13, 10))
+
+
+def _zoom_in(d: _Pen):
+    """虫眼鏡の中に「+」(拡大)。"""
+    _zoom_out(d)
+    d.line((10, 7), (10, 13))
+
+
 def _url_open(d: _Pen):
     _globe(d, 12, 12, 9.6)
 
@@ -188,6 +201,8 @@ def _merge(d: _Pen):
 
 _DRAW = {
     "search": _search,            # 虫眼鏡
+    "zoom_in": _zoom_in,          # 虫眼鏡+「+」(表の拡大)
+    "zoom_out": _zoom_out,        # 虫眼鏡+「−」(表の縮小)
     "url_input": _url_input,      # 地球 + 右下に左向きの矢印
     "url_open": _url_open,        # 地球
     "same_kind": _same_kind,      # 横線3本(同じ種類のパーツの一覧を表示)

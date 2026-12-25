@@ -41,6 +41,7 @@ class EntryDetail(QWidget):
               ("発注先", lambda e: supplier_name(e.order.supplier)),
               ("販売コード", lambda e: e.order.part_no),
               ("単価", _price),
+              ("商品名", lambda e: e.order.product_name),
               ("URL", lambda e: e.order.url),
               ("メモ", lambda e: e.order.note),
               ("メーカー型番", lambda e: e.mpn),
@@ -70,8 +71,8 @@ class EntryEditor(QWidget):
     """登録1件の中身を書き換える欄(EntryDetail と同じ並び)。"""
     changed = Signal()
     FIELDS = [("value", "値"), ("footprint", "フットプリント"), ("size", "サイズ"), ("name", "名前"),
-              ("supplier", "発注先"), ("part_no", "販売コード"), ("unit_price", "単価"), ("url", "URL"),
-              ("note", "メモ"), ("mpn", "メーカー型番"), ("manufacturer", "メーカー"), ("description", "説明")]
+              ("supplier", "発注先"), ("part_no", "販売コード"), ("unit_price", "単価"),
+              ("product_name", "商品名"), ("url", "URL"), ("note", "メモ"), ("mpn", "メーカー型番"), ("manufacturer", "メーカー"), ("description", "説明")]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -99,7 +100,7 @@ class EntryEditor(QWidget):
             str(int(o.unit_price)) if o.unit_price == int(o.unit_price) else str(o.unit_price))
         for key, text in {"value": e.value, "footprint": e.footprint, "size": e.display_size,
                           "name": e.display_name, "part_no": o.part_no, "unit_price": price, "url": o.url,
-                          "note": o.note, "mpn": e.mpn, "manufacturer": e.manufacturer,
+                          "product_name": o.product_name, "note": o.note, "mpn": e.mpn, "manufacturer": e.manufacturer,
                           "description": e.description}.items():
             self.edits[key].setText(text)
             self.edits[key].setCursorPosition(0)
@@ -243,7 +244,7 @@ class PickFromDbDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel("検索:"))
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("値・名前・販売コード・発注先・メモなど")
+        self.ed_search.setPlaceholderText("値・名前・販売コード・発注先・商品名・メモなど")
         self.ed_search.setClearButtonEnabled(True)
         self.ed_search.textChanged.connect(lambda _: self.refresh())
         row.addWidget(self.ed_search, 1)
@@ -332,7 +333,7 @@ class PickFromDbDialog(QDialog):
         for e in entries:
             same = e.key == self.key
             hay = " ".join([e.value, e.footprint, e.display_name, e.display_size,
-                            supplier_name(e.order.supplier), e.order.part_no, e.order.note,
+                            supplier_name(e.order.supplier), e.order.part_no, e.order.product_name, e.order.note,
                             e.mpn, e.description]).lower()
             if text and text not in hay:
                 continue

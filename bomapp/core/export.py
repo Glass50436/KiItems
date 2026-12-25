@@ -27,16 +27,17 @@ from .models import BomLine, split_by_order
 from .grouping import rows_by_category, BOARD_SEP
 from .suppliers import supplier_name
 
-# /2 で各行に "need"(必要数)、/3 で "out_of_stock"(在庫なし)、/4 で "stock"(在庫の数)を追加
-JSON_SCHEMA = "kicad-bom-orderlist/4"
+# /2 で各行に "need"(必要数)、/3 で "out_of_stock"(在庫なし)、/4 で "stock"(在庫の数)、
+# /5 で "order" に "product_name"(商品名)を追加
+JSON_SCHEMA = "kicad-bom-orderlist/5"
 
 # 「在庫数」は手で入力した在庫の数。最後の「在庫」は在庫なしの印(列の名前が重ならないよう分けた)
 PART_HEADERS = ["分類", "リファレンス", "名前", "サイズ", "部品数", "在庫数", "必要数", "フットプリント",
                 "メーカー型番",
-                "発注先", "品番", "単価(円)", "URL", "メモ", "在庫"]
+                "発注先", "品番", "単価(円)", "商品名", "URL", "メモ", "在庫"]
 STOCK_TEXT = "在庫なし"  # 「在庫」の列に出す文字(在庫なしとして登録した部品だけ。Excel では行を赤字にもする)
 # Excel の発注シート(「発注_○○」)の列(ユーザーの要望)。左から
-#   名前・サイズ・販売コード・個数・在庫数・必要数・単価・小計・URL・メモ・在庫
+#   名前・サイズ・販売コード・個数・在庫数・必要数・単価・小計・商品名・URL・メモ・在庫
 # 「販売コード」は秋月電子のシートだけに入れる(ほかの発注先のシートには列ごと出さない)。
 # (部品一覧のシートと CSV の列名は「品番」のまま)
 # 回路図PDFが2枚以上なら、「個数」は基板ごとの個数と「合計」に分けて、見出しを2段にする
@@ -52,6 +53,7 @@ _ORDER_COLUMNS = [
     ("必要数", 7, lambda l: _price(l.order.need)),
     ("単価(円)", 9, lambda l: _price(l.order.unit_price)),
     ("小計(円)", 9, lambda l: _price(l.subtotal)),
+    ("商品名", 30, lambda l: l.order.product_name),
     ("URL", 40, lambda l: l.order.url),
     ("メモ", 20, lambda l: l.order.note),
     ("在庫", 9, lambda l: STOCK_TEXT if l.order.out_of_stock else ""),
@@ -101,7 +103,7 @@ def _part_row(category: str, ref: str, line: BomLine, counts: dict[str, int]) ->
     o = line.order_for(ref)
     return [category, ref, line.name_for(ref), line.size_for(ref),
             counts.get(ref, line.quantity), _price(o.stock), _price(o.need), line.footprint, line.mpn,
-            supplier_name(o.supplier), o.part_no, _price(o.unit_price), o.url, o.note,
+            supplier_name(o.supplier), o.part_no, _price(o.unit_price), o.product_name, o.url, o.note,
             STOCK_TEXT if o.out_of_stock else ""]
 
 
@@ -237,7 +239,7 @@ def to_xlsx(lines: list[BomLine], path: str | Path, title: str = "",
     wb = Workbook()
     ws = wb.active
     ws.title = "部品一覧"
-    header(ws, PART_HEADERS[1:], [12, 28, 9, 7, 7, 7, 36, 22, 10, 16, 9, 40, 20, 9])
+    header(ws, PART_HEADERS[1:], [12, 28, 9, 7, 7, 7, 36, 22, 10, 16, 9, 30, 40, 20, 9])
     url_col_all = PART_HEADERS.index("URL")  # 分類の列を除くので、1から数えた列番号と同じ
     for cat, rows in rows_by_category(lines).items():
         ws.append([f"{cat}({len(rows)}個)"])

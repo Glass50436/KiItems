@@ -14,7 +14,7 @@
      "value": "100k", "footprint": "Resistor_SMD:R_1206_3216Metric", "size": "3216",
      "mpn": "", "manufacturer": "", "description": "Resistor", "category": "抵抗",
      "order": {"name": "", "size": "", "supplier": "akizuki", "part_no": "R-xxxxx",
-               "unit_price": 10, "url": "...", "note": "", "updated": "..."}}
+               "unit_price": 10, "url": "...", "product_name": "", "note": "", "updated": "..."}}
   ]
 }
 
@@ -82,8 +82,8 @@ class DbEntry:
                    category=line.category, order=o)
 
     def edited(self, *, value: str, footprint: str, size: str, name: str, supplier: str, part_no: str,
-               unit_price: float | None, url: str, note: str, mpn: str, manufacturer: str,
-               description: str) -> "DbEntry":
+               unit_price: float | None, url: str, product_name: str, note: str, mpn: str,
+               manufacturer: str, description: str) -> "DbEntry":
         """画面で直した内容の写し(ID・登録日・分類はそのまま)。size と name は画面に出ている文字。"""
         e = DbEntry.from_dict(self.to_dict())
         fp_size = size_from_footprint(footprint)
@@ -99,7 +99,8 @@ class DbEntry:
         else:
             e.size, o.size = size, ""
         o.name = "" if name == value else name
-        o.supplier, o.part_no, o.unit_price, o.url, o.note = supplier, part_no, unit_price, url, note
+        o.supplier, o.part_no, o.unit_price, o.url = supplier, part_no, unit_price, url
+        o.product_name, o.note = product_name, note
         o.updated = datetime.now().isoformat(timespec="seconds")
         return e
 

@@ -19,7 +19,7 @@ from ..core.grouping import natural_key
 from ..core.models import BomLine, PARTNO_SUPPLIER
 from ..core.suppliers import supplier_name
 
-COLUMNS = ["リファレンス", "名前", "サイズ", "発注先", "販売コード", "単価", "メモ"]
+COLUMNS = ["リファレンス", "名前", "サイズ", "発注先", "販売コード", "単価", "商品名", "メモ"]
 
 
 class SameKindWindow(QDialog):
@@ -36,7 +36,7 @@ class SameKindWindow(QDialog):
         self.show_ref = show_ref
         refs = sorted(line.references, key=natural_key)
         self.setWindowTitle(f"同じ種類のパーツ: {line.value}({len(refs)}個)")
-        self.resize(720, 380)
+        self.resize(860, 380)
 
         lay = QVBoxLayout(self)
         info = QLabel(f"回路図の値: {line.value}\nフットプリント: {line.footprint or '(なし)'}\n"
@@ -51,7 +51,7 @@ class SameKindWindow(QDialog):
         self.list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.list.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.list.header().setSectionResizeMode(len(COLUMNS) - 1, QHeaderView.Stretch)
-        for c, w in enumerate([100, 170, 70, 90, 90, 60]):
+        for c, w in enumerate([100, 170, 70, 90, 90, 60, 160]):
             self.list.setColumnWidth(c, w)
         bold = QFont(self.list.font())
         bold.setBold(True)
@@ -60,7 +60,7 @@ class SameKindWindow(QDialog):
             item = QTreeWidgetItem([
                 ref, line.name_for(ref), line.size_for(ref), supplier_name(o.supplier),
                 o.part_no if o.supplier == PARTNO_SUPPLIER else "-",
-                "" if o.unit_price is None else f"{o.unit_price:g}", o.note])
+                "" if o.unit_price is None else f"{o.unit_price:g}", o.product_name, o.note])
             item.setData(0, Qt.UserRole, ref)
             item.setTextAlignment(5, Qt.AlignRight | Qt.AlignVCenter)
             item.setToolTip(0, "クリックで「一覧で表示」のこの部品の場所を表示")

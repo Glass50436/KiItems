@@ -1,6 +1,6 @@
 """「同じ種類のパーツにまとめて反映する」の確認画面。
 
-選んだ行の発注情報(発注先・販売コード・単価・URL・メモ)を、同じ種類のパーツ
+選んだ行の発注情報(発注先・販売コード・単価・商品名・URL・メモ)を、同じ種類のパーツ
 (値とフットプリントが同じもの)に入れる前に、どのパーツに何が入るかを見せる。
 """
 
@@ -38,6 +38,9 @@ class ApplySameDialog(QDialog):
         form.addRow("発注先:", QLabel(supplier_name(src.supplier)))
         form.addRow("販売コード:", QLabel(src.part_no or "(空)"))
         form.addRow("単価:", QLabel(_price(src) or "(空)"))
+        product = QLabel(src.product_name or "(空)")
+        product.setWordWrap(True)
+        form.addRow("商品名:", product)
         url = QLabel(src.url or "(空)")
         url.setWordWrap(True)
         form.addRow("URL:", url)

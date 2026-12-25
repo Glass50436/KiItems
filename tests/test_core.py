@@ -206,7 +206,7 @@ def test_rows_are_independent(tmp_path: Path):
     # 保存すると、空の行も含めて全部の行を /3 で書く
     doc.save(tmp_path / "a.kiitems", db)
     data = json.loads((tmp_path / "a.kiitems").read_text(encoding="utf-8"))
-    assert data["schema"] == "kicad-bom-project/7"
+    assert data["schema"] == "kicad-bom-project/8"
     assert set(data["rows"]) == {"R1", "R2", "J1", "H1"} and "orders" not in data
     assert data["rows"]["R2"]["supplier"] == "akizuki"
 
@@ -233,7 +233,7 @@ def test_export_splits_by_name_and_size(tmp_path: Path):
     ws = load_workbook(tmp_path / "a.xlsx")["発注_秋月電子"]
     # 発注シートの列: 左から名前・サイズ・販売コード(秋月のみ)・個数・在庫数・必要数・単価・小計・URL・メモ・在庫
     head = [c.value for c in ws[1]]
-    assert head == ["名前", "サイズ", "販売コード", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "URL", "メモ", "在庫"]
+    assert head == ["名前", "サイズ", "販売コード", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "商品名", "URL", "メモ", "在庫"]
     data = [r for r in ws.iter_rows(min_row=2, values_only=True) if any(v not in (None, "") for v in r)]
     rows = sorted((r[0], r[3], r[5]) for r in data if r[0] != "合計")
     assert rows == [("10k", 2, None), ("精密抵抗", 1, 3)]
@@ -255,7 +255,7 @@ def test_export_splits_by_name_and_size(tmp_path: Path):
     lines, _ = doc.build_lines(True, db)
     export.to_xlsx(lines, tmp_path / "b.xlsx")
     head_dk = [c.value for c in load_workbook(tmp_path / "b.xlsx")["発注_DigiKey"][1]]
-    assert head_dk == ["名前", "サイズ", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "URL", "メモ", "在庫"]
+    assert head_dk == ["名前", "サイズ", "個数", "在庫数", "必要数", "単価(円)", "小計(円)", "商品名", "URL", "メモ", "在庫"]
 
 
 def test_old_project_files(tmp_path: Path):
@@ -331,7 +331,7 @@ def test_partsdb_register_and_pick(tmp_path: Path):
     line = BomLine("100k", "Resistor_SMD:R_1206_3216Metric", ["R1", "R2"], size="3216",
                    description="Resistor", category="抵抗")
     line.row_orders = {"R1": OrderInfo(name="チップ抵抗", supplier="akizuki", part_no="R-1",
-                                       unit_price=10, url="https://x", note="メモ"),
+                                       unit_price=10, url="https://x", product_name="10本入", note="メモ"),
                        "R2": OrderInfo(supplier="digikey", part_no="D-1")}
     db = PartsDB(tmp_path / "db.json")
     a = db.add(DbEntry.from_line(line, "R1"))
@@ -344,8 +344,8 @@ def test_partsdb_register_and_pick(tmp_path: Path):
     db2 = PartsDB(tmp_path / "db.json")
     e = next(x for x in db2.entries if x.id == a.id)
     assert (e.value, e.size, e.description, e.category) == ("100k", "3216", "Resistor", "抵抗")
-    assert (e.display_name, e.order.supplier, e.order.unit_price, e.order.url, e.order.note) == \
-        ("チップ抵抗", "akizuki", 10, "https://x", "メモ")
+    assert (e.display_name, e.order.supplier, e.order.unit_price, e.order.url, e.order.product_name,
+            e.order.note) == ("チップ抵抗", "akizuki", 10, "https://x", "10本入", "メモ")
     assert len(db2.same_kind(line.key)) == 2
     order = [x.value for x in db2.sorted_for(line.key)]
     assert order == ["100k", "100k", "0.1uF"]  # 同じ種類が上
@@ -569,7 +569,7 @@ def test_export_stock_count(tmp_path: Path):
         crow = {r["リファレンス"]: r for r in _csv.DictReader(f)}
     assert crow["R1"]["在庫数"] == "1"
     data = export.to_dict([line])
-    assert data["schema"] == "kicad-bom-orderlist/4"
+    assert data["schema"] == "kicad-bom-orderlist/5"
     assert data["suppliers"][0]["lines"][0]["stock"] == 1
 
 
@@ -1050,7 +1050,7 @@ def test_overview_for_ai(tmp_path: Path):
     doc.save(path, None)
     data = json.loads(path.read_text(encoding="utf-8"))
     assert list(data)[:4] == ["schema", "saved", "readme", "overview"]  # 先頭だけ読んでも分かるように
-    assert data["schema"] == "kicad-bom-project/7"  # 1.1.0 でも開けるように、番号は変えない
+    assert data["schema"] == "kicad-bom-project/8"
     ov = data["overview"]
     r1, r2, screw = ov["部品"]  # 非表示の J1 と取り付け穴 H1 は入らない
     assert (r1["名前"], r1["個数"], r1["リファレンス"], r1["発注先"]) == ("10k", 1, "R1", "秋月電子")
@@ -1083,6 +1083,7 @@ def test_board_filter(tmp_path: Path, monkeypatch):
     from bomapp.core.project import BomDocument
     from bomapp.gui.bom_tree import REFS_ROLE
     from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "setup_db", lambda *a, **k: None)  # ほかのテストの画面の案内を出さない
     w = MainWindow()
     r = "Resistor_SMD:R_0603_1608Metric"
     doc = BomDocument(parts=[Part("R1", "10k", r), Part("R2", "22k", r)], source_pdf="C:/x/main.pdf")
@@ -1119,6 +1120,217 @@ def test_board_filter(tmp_path: Path, monkeypatch):
     app.processEvents()
 
 
+def test_column_widths(tmp_path: Path, monkeypatch):
+    """列の幅(1.4.0): 見出しの境目のドラッグで変わり、作り直し・表示の切り替え・再起動でも残る。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.config import Settings
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.bom_tree import COL_COUNT, COL_NAME, COL_NOTE, COL_REF, COL_URL, MIN_COL_WIDTH
+    from bomapp.gui.main_window import MainWindow
+    r = "Resistor_SMD:R_0603_1608Metric"
+
+    def window():
+        w = MainWindow()
+        w.resize(1800, 700)
+        w._set_document(BomDocument(parts=[Part("R1", "10k", r), Part("R2", "22k", r)],
+                                    source_pdf="C:/x/main.pdf"), None)
+        w.grab()  # 並べ終わらせる
+        return w
+
+    def drag(tree, col, dx):
+        h = tree.header()
+        x = h.sectionViewportPosition(col) + h.sectionSize(col) - 1
+        y = h.height() // 2
+        QTest.mousePress(h.viewport(), Qt.LeftButton, Qt.NoModifier, QPoint(x, y))
+        QTest.mouseMove(h.viewport(), QPoint(x + dx // 2, y))
+        QTest.mouseMove(h.viewport(), QPoint(x + dx, y))
+        QTest.mouseRelease(h.viewport(), Qt.LeftButton, Qt.NoModifier, QPoint(x + dx, y))
+
+    w = window()
+    t = w.tree
+    first = [t.columnWidth(c) for c in range(t.columnCount())]
+    assert t.column_widths == {} and t.header().length() == t.viewport().width()  # メモが残り全部
+    drag(t, COL_NAME, 60)
+    assert t.columnWidth(COL_NAME) == first[COL_NAME] + 60 and set(t.column_widths) == {"name"}
+    assert t.header().length() == t.viewport().width()
+    drag(t, COL_REF, 30)
+    w.set_grouped_view(False)  # 1部品1行のリファレンスの幅は別
+    assert t.columnWidth(COL_NAME) == first[COL_NAME] + 60 and "ref" not in t.column_widths
+    assert t.columnWidth(COL_REF) < first[COL_REF] + 30
+    w.set_grouped_view(True)
+    assert t.columnWidth(COL_REF) == first[COL_REF] + 30 and t.columnWidth(COL_COUNT) == first[COL_COUNT]
+    drag(t, COL_URL, -1000)
+    assert t.columnWidth(COL_URL) == MIN_COL_WIDTH  # 消えるまでは狭くならない
+    drag(t, COL_NOTE, -40)  # メモは、自分で変えるとその幅のまま
+    note = t.columnWidth(COL_NOTE)
+    w.resize(1600, 700)
+    w.grab()
+    assert t.columnWidth(COL_NOTE) == note
+    t.resizeColumnToContents(COL_NAME)  # 境目のダブルクリックと同じ
+    assert t.columnWidth(COL_NAME) < first[COL_NAME]
+    # 回路図PDFが2枚以上: リファレンスの列は見えないまま、基板の列の幅も変えられる
+    w.doc.add_source("C:/x/sub.pdf", [Part("R1", "10k", r)])
+    w._rebuild_lines()
+    assert t.columnWidth(COL_REF) == 0
+    k = t._board_col(1)
+    before = t.columnWidth(k)
+    drag(t, k, 25)
+    w._rebuild_lines()
+    assert t.columnWidth(k) == before + 25 and t.column_widths["board:sub"] == before + 25
+    saved = dict(t.column_widths)
+    w._modified = False
+    w.close()  # 閉じるときに、まだ書いていない幅も保存する
+    assert Settings.load().column_widths == saved
+
+    w = window()
+    t = w.tree
+    assert t.columnWidth(COL_NOTE) == note and t.columnWidth(COL_REF) == first[COL_REF] + 30
+    t.reset_column_widths(COL_NOTE)
+    assert "note" not in t.column_widths and t.header().length() == t.viewport().width()
+    t.reset_column_widths()
+    assert [t.columnWidth(c) for c in range(t.columnCount())] == first
+    w._modified = False
+    w.close()
+    assert Settings.load().column_widths == {}
+
+
+def test_table_zoom(tmp_path: Path, monkeypatch):
+    """表の拡大・縮小(1.4.0): Ctrl+ホイールとボタンで変わり、倍率が出て、次の起動でも残る。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from main import STYLE
+    from bomapp.core.config import Settings
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.bom_tree import BASE_FONT_PT, COL_NAME, COL_URL, ZOOM_MAX, ZOOM_MIN
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda self: None)  # 失敗したときに画面で止まらないように
+    r = "Resistor_SMD:R_0603_1608Metric"
+    old_style = app.styleSheet()
+    app.setStyleSheet(STYLE)
+    assert f"QTreeView {{ font-size: {BASE_FONT_PT}pt; }}" in STYLE  # 100% の大きさは同じ
+
+    def window():
+        w = MainWindow()
+        w.resize(1500, 700)
+        w._set_document(BomDocument(parts=[Part("R1", "10k", r), Part("R2", "22k", r)],
+                                    source_pdf="C:/x/main.pdf"), None)
+        w.grab()
+        return w
+
+    def wheel(tree, delta, mod=Qt.ControlModifier):
+        e = QWheelEvent(QPointF(50, 50), QPointF(50, 50), QPoint(), QPoint(0, delta), Qt.NoButton, mod,
+                        Qt.NoScrollPhase, False)
+        app.sendEvent(tree.viewport(), e)
+
+    def look(tree):
+        row = tree.topLevelItem(0).child(0)
+        return (tree.visualItemRect(row).height(), tree.font().pointSizeF(), tree.header().font().pointSizeF(),
+                tree.topLevelItem(0).font(0).pointSizeF(), tree.columnWidth(COL_NAME), tree.columnWidth(COL_URL))
+
+    try:
+        w = window()
+        t = w.tree
+        base = look(t)
+        assert t.zoom == 100 and t.lbl_zoom.isHidden()
+        wheel(t, 120, Qt.NoModifier)
+        assert t.zoom == 100
+        item = t.topLevelItem(0).child(0)
+        for _ in range(5):
+            wheel(t, 120)
+        w.grab()
+        assert t.zoom == 150 and t.lbl_zoom.text() == "150%" and not t.lbl_zoom.isHidden()
+        assert t.topLevelItem(0).child(0) is item  # 一覧は作り直さない
+        assert all(1.3 < b / a < 1.7 for a, b in zip(base, look(t))), (base, look(t))
+        wheel(t, 60)
+        assert t.zoom == 150
+        wheel(t, 60)  # タッチパッドの細かい動きは、たまったら1段
+        assert t.zoom == 160
+        w.btn_zoom_out.click()
+        assert t.zoom == 150
+        t.setColumnWidth(COL_URL, 450)  # 幅は 100% のときの長さで覚える
+        assert t.column_widths["url"] == 300
+        t.set_zoom(1000)
+        assert t.zoom == ZOOM_MAX and not w.btn_zoom_in.isEnabled() and w.btn_zoom_out.isEnabled()
+        t.set_zoom(0)
+        assert t.zoom == ZOOM_MIN and not w.btn_zoom_out.isEnabled() and t.columnWidth(COL_URL) == 150
+        t.set_zoom(100)
+        w.grab()
+        assert look(t)[:5] == base[:5] and t.columnWidth(COL_URL) == 300
+        w.btn_zoom_in.click()
+        w._modified = False
+        w.close()
+        assert Settings.load().table_zoom == 110
+        w = window()
+        assert w.tree.zoom == 110 and w.tree.lbl_zoom.isHidden()  # 起動したときは倍率を出さない
+        assert w.tree.font().pointSizeF() > base[1]
+        w._modified = False
+        w.close()
+    finally:
+        app.setStyleSheet(old_style)
+
+
+def test_product_name(tmp_path: Path, monkeypatch):
+    """商品名(1.4.0): URL から読んだタイトルは「名前」ではなく「商品名」に入る。保存・書き出しにも出る。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    import csv
+    from bomapp.core.digikey import DigiKeyProduct
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.bom_tree import COL_NAME, COL_NOTE, COL_PRODUCT, COL_URL
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda self: None)
+    r = "Resistor_SMD:R_0603_1608Metric"
+    w = MainWindow()
+    w._set_document(BomDocument(parts=[Part("R1", "10k", r), Part("R2", "10k", r)], source_pdf="C:/x/m.pdf"), None)
+    assert (COL_PRODUCT + 1, COL_URL + 1) == (COL_URL, COL_NOTE)  # 単価と URL の間
+    url = "https://www.digikey.jp/ja/products/detail/yageo/RC0603FR-0710KL/727133"
+    for ref in ("R1", "R2"):
+        w.doc.set_row_order(ref, OrderInfo(name="自分の名前", url=url))
+    w._rebuild_lines()
+    got = w._digikey_result(DigiKeyProduct(description="RES 10K OHM", mpn="X", digikey_number="D-1",
+                                           unit_price=5), None)
+    w._on_shop_fetched((["R1", "R2"], url, "DigiKey"), got, None)
+    o = OrderInfo.from_dict(w.doc.rows["R1"])
+    assert (o.name, o.product_name, o.supplier, o.unit_price) == ("自分の名前", "RES 10K OHM", "digikey", 5)
+    w.tree.rebuild()
+    item = w.tree.topLevelItem(0).child(0)
+    assert (item.text(COL_NAME), item.text(COL_PRODUCT)) == ("自分の名前", "RES 10K OHM")
+    item.setText(COL_PRODUCT, "手で直した")  # 手でも入力できる
+    assert w.doc.rows["R2"]["product_name"] == "手で直した"
+    w.undo_stack.undo()
+    w.undo_stack.undo()
+    assert w.doc.rows["R1"]["product_name"] == "" and w.doc.rows["R1"]["name"] == "自分の名前"
+    w.undo_stack.redo()
+    w.tree.set_text_filter("res 10k")
+    assert w.tree.topLevelItemCount() == 1  # 検索でも見つかる
+    w.doc.save(tmp_path / "a.kiitems", None, True)
+    text = (tmp_path / "a.kiitems").read_text(encoding="utf-8")
+    data = json.loads(text)
+    assert data["overview"]["部品"][0]["商品名"] == "RES 10K OHM"
+    assert BomDocument.load(tmp_path / "a.kiitems").rows["R2"]["product_name"] == "RES 10K OHM"
+    (tmp_path / "old.kiitems").write_text(text.replace("project/8", "project/7").replace("product_name", "x"),
+                                          encoding="utf-8")  # 1.3.0 までのファイルも開ける
+    assert BomDocument.load(tmp_path / "old.kiitems").rows["R1"].get("product_name", "") == ""
+    export.to_csv(w.lines, tmp_path / "a.csv")
+    with open(tmp_path / "a.csv", encoding="utf-8-sig") as f:
+        assert next(csv.DictReader(f))["商品名"] == "RES 10K OHM"
+    # 商品名だけが違えば、まとめて表示でも別の行
+    w.doc.set_row_order("R2", OrderInfo(name="自分の名前", url=url, supplier="digikey", part_no="D-1",
+                                        unit_price=5, product_name="別の商品"))
+    w._rebuild_lines()
+    assert len(split_by_order(w.lines, by_name=True)) == 2
+    w._modified = False
+    w.close()
+
+
 def test_kicad_guide_button(tmp_path: Path, monkeypatch):
     """点線の欄の「KiCadからPDFを取り込む方法」: 説明だけが開き、PDFを選ぶ画面は出ない(1.2.0)。"""
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -1127,6 +1339,7 @@ def test_kicad_guide_button(tmp_path: Path, monkeypatch):
     from PySide6.QtTest import QTest
     app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
     from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "setup_db", lambda *a, **k: None)  # ほかのテストの画面の案内を出さない
     opened = []
     monkeypatch.setattr(MainWindow, "_on_drop_clicked", lambda self: opened.append(1))
     w = MainWindow()
@@ -1387,7 +1600,7 @@ def test_db_entry_edited():
 
     def ed(src=e, **kw):
         base = dict(value=src.value, footprint=src.footprint, size=src.display_size, name=src.display_name,
-                    supplier=src.order.supplier, part_no="", unit_price=None, url="", note="", mpn="",
+                    supplier=src.order.supplier, part_no="", unit_price=None, url="", product_name="", note="", mpn="",
                     manufacturer="", description="")
         return src.edited(**{**base, **kw})
     a = ed(value="3.3k", footprint="Resistor_SMD:R_0603_1608Metric")
@@ -1478,7 +1691,7 @@ def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
     d.btn_save.click()
     assert len(warned) == 3 and d.editing and stored("x1").order.unit_price == 1234567
     new = {"value": "3.3k", "footprint": "Resistor_SMD:R_0603_1608Metric", "size": "特注", "name": "抵抗",
-           "part_no": "125222", "url": "https://example.com/", "note": "メモ", "mpn": "M1",
+           "part_no": "125222", "url": "https://example.com/", "product_name": "商品", "note": "メモ", "mpn": "M1",
            "manufacturer": "メーカー", "description": "説明"}
     for k, v in new.items():
         ed.edits[k].setText(v)
@@ -1487,8 +1700,9 @@ def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
     e = stored("x1")
     assert not d.editing and d.selected_entry().id == "x1"
     assert (e.value, e.footprint, e.display_size, e.display_name, e.order.supplier, e.order.part_no,
-            e.order.unit_price, e.order.url, e.order.note, e.mpn, e.manufacturer, e.description) == (
-        "3.3k", new["footprint"], "特注", "抵抗", "akizuki", "125222", 1200, new["url"], "メモ", "M1",
+            e.order.unit_price, e.order.url, e.order.product_name, e.order.note, e.mpn, e.manufacturer,
+            e.description) == (
+        "3.3k", new["footprint"], "特注", "抵抗", "akizuki", "125222", 1200, new["url"], "商品", "メモ", "M1",
         "メーカー", "説明")
     assert stored("x2").value == "AZ1117"
 

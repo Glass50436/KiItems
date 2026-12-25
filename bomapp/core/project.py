@@ -4,7 +4,7 @@
 このファイルがあれば、PDFがなくても同じ部品リストを開ける。中身は人が読めるJSON。
 
 {
-  "schema": "kicad-bom-project/7",
+  "schema": "kicad-bom-project/8",
   "saved": "2026-11-30T18:30:00",
   "readme": ["これは KiItems ..."],                   # AI 向けの読み方(core/overview.py。読み込まない)
   "overview": {"部品": [{"名前": "1k", ...}]},        # 部品と発注情報をまとめた一覧(同じく読み込まない)
@@ -18,12 +18,12 @@
   "hidden": ["J1"],
   "rows": {                                           # 行(リファレンス)ごとの発注情報
     "R1": {"name": "", "size": "", "supplier": "akizuki", "part_no": "R-25102",
-           "unit_price": 1.0, "url": "", "note": "", "need": 8, "out_of_stock": false,
+           "unit_price": 1.0, "url": "", "product_name": "", "note": "", "need": 8, "out_of_stock": false,
            "stock": 10, "updated": "..."}
   }
 }
 
-発注情報(名前・サイズ・発注先・品番・単価・URL・メモ)は、行ごとに "rows" に入れる。
+発注情報(名前・サイズ・発注先・品番・単価・URL・商品名・メモ)は、行ごとに "rows" に入れる。
 名前・サイズの "" は「回路図の値・サイズのまま」。
 
 "rows" にない行(新しく増えた部品など)は、同じ部品(値とフットプリントが同じ)の
@@ -37,7 +37,9 @@
 /5 → /6: 回路図PDFを複数持てるようにする("sources")。/5 までの "parts" と "source_pdf" は、
          1枚だけの "sources" として読む。
 /6 → /7: "rows" に在庫の数("stock"。手で入力する数、null は未入力)を入れる。
-"readme" と "overview"(1.2.0)は、ほかの項目から作った写しで、読み込まない。1.1.0 でも開けるよう、番号は上げていない。
+/7 → /8: "rows" に商品名("product_name")を入れる(1.4.0)。1.3.0 までの版は、読むと商品名を落として保存して
+         しまうので、番号を上げて開けないようにした(更新の案内が出る)。
+"readme" と "overview"(1.2.0)は、ほかの項目から作った写しで、読み込まない。これを足したときは番号を上げていない。
 
 回路図PDFが2枚以上あるときは、すべての部品のリファレンスを「基板名:R1」の形にする
 (別々の基板に同じ R1 があっても区別できるように。1枚だけのときは R1 のまま。ユーザーの要望)。
@@ -65,9 +67,10 @@ from .overview import README, build_overview
 from .partsdb import PartsDB
 from .pdf_extract import extract_parts_from_pdf, is_bom_target
 
-SCHEMA = "kicad-bom-project/7"
+SCHEMA = "kicad-bom-project/8"
 READABLE_SCHEMAS = ("kicad-bom-project/1", "kicad-bom-project/2", "kicad-bom-project/3",
-                    "kicad-bom-project/4", "kicad-bom-project/5", "kicad-bom-project/6", SCHEMA)
+                    "kicad-bom-project/4", "kicad-bom-project/5", "kicad-bom-project/6",
+                    "kicad-bom-project/7", SCHEMA)
 EXTENSION = ".kiitems"  # 1.1.0 で .kbom から変えた(ユーザーの要望。.kbom は開けない)
 NEW_LIST_NAME = "新しい部品リスト"  # PDFから作っていない部品リストの名前(題名・保存の既定の名前)
 ROW_FIELDS = tuple(f.name for f in dc_fields(OrderInfo))  # 行ごとに持つ項目
