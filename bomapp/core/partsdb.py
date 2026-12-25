@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .grouping import size_from_footprint
+from .grouping import CATEGORY_LABELS, category_from_footprint, line_category, size_from_footprint
 from .appdirs import config_dir, is_cloud_path
 from .models import BomLine, OrderInfo
 
@@ -68,6 +68,11 @@ class DbEntry:
     def display_size(self) -> str:
         return self.order.size or self.size
 
+    @property
+    def kind(self) -> str:
+        """種類(分類の見出し)。1.4.0 までの登録には入っていないので、フットプリントから見分ける。"""
+        return self.category if self.category in CATEGORY_LABELS else category_from_footprint(self.footprint)
+
     @classmethod
     def from_line(cls, line: BomLine, ref: str) -> "DbEntry":
         """一覧の行(その中の ref の部品)から、登録する内容を作る。"""
@@ -79,12 +84,12 @@ class DbEntry:
         footprint = line.footprint if not line.manual else ""
         return cls(value=line.value, footprint=footprint, size=line.size, mpn=line.mpn,
                    manufacturer=line.manufacturer, description=line.description,
-                   category=line.category, order=o)
+                   category=line_category(ref, line)[1], order=o)
 
     def edited(self, *, value: str, footprint: str, size: str, name: str, supplier: str, part_no: str,
                unit_price: float | None, url: str, product_name: str, note: str, mpn: str,
-               manufacturer: str, description: str) -> "DbEntry":
-        """画面で直した内容の写し(ID・登録日・分類はそのまま)。size と name は画面に出ている文字。"""
+               manufacturer: str, description: str, category: str | None = None) -> "DbEntry":
+        """画面で直した内容の写し(ID・登録日はそのまま)。size と name は画面に出ている文字。"""
         e = DbEntry.from_dict(self.to_dict())
         fp_size = size_from_footprint(footprint)
         if not self.order.size and size == self.size and footprint != self.footprint and fp_size:
@@ -93,6 +98,8 @@ class DbEntry:
             name = ""       # 名前は直していない: 値と同じまま
         e.value, e.footprint, e.mpn = value, footprint, mpn
         e.manufacturer, e.description = manufacturer, description
+        if category is not None and category != self.kind:  # 直していなければ、見分けただけの種類は書かない
+            e.category = category
         o = e.order
         if fp_size:         # フットプリントからサイズが分かる: 違うサイズを入れたときだけ覚える
             e.size, o.size = fp_size, "" if size in ("", fp_size) else size
@@ -269,6 +276,11 @@ class PartsDB:
         others = sorted((e for e in self.entries if e.id not in ids),
                         key=lambda e: (e.value.lower(), e.footprint, e.registered))
         return same + others
+
+    def by_kind(self, entries: list[DbEntry]) -> list[tuple[str, list[DbEntry]]]:
+        """種類ごとに分ける(部品の一覧の見出しと同じ順。中の順はそのまま)。登録のない種類は出さない。"""
+        groups = ((label, [e for e in entries if e.kind == label]) for label in CATEGORY_LABELS)
+        return [(label, es) for label, es in groups if es]
 
     def get(self, key: str) -> OrderInfo | None:
         """同じ種類の、いちばん新しい登録の発注情報(なければ None)。"""

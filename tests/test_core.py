@@ -1748,3 +1748,77 @@ def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
 
     pick = PickFromDbDialog(w.db, "", "R1", w._delete_db_entry, None)  # 部品に入れる画面には出さない
     assert pick.btn_edit.isHidden() and pick.btn_save.isHidden()
+
+
+def test_db_kinds(tmp_path: Path, monkeypatch):
+    """部品データベースを種類ごとに出す: 種類の決め方・見出し・折りたたみ・絞り込み・種類の編集。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from bomapp.gui.partsdb_dialogs import PickFromDbDialog, SAME_HEAD
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+
+    line = BomLine(value="10k", footprint="Resistor_SMD:R_0603_1608Metric", references=["main:R1"])
+    assert DbEntry.from_line(line, "main:R1").category == "抵抗"  # 登録するときに入る
+    ic = "ユニット部品(IC・モジュール)"
+    for fp, kind in {"Capacitor_SMD:C_0603_1608Metric": "コンデンサー", "Package_DIP:DIP-12_W7.62mm": ic,
+                     "Package_TO_SOT_SMD:TO-252-3_TabPin2": "その他", "自作:R_1": "その他", "": "その他"}.items():
+        assert DbEntry(value="x", footprint=fp).kind == kind
+    assert DbEntry(value="x", footprint="Resistor_SMD:R_1", category="コネクタ").kind == "コネクタ"
+
+    db = PartsDB(tmp_path / "parts_db.json")
+    db.add(DbEntry(value="NJM", footprint="Package_TO_SOT_SMD:TO-252-3_TabPin2", id="u"))
+    db.add(DbEntry(value="1uF", footprint="Capacitor_SMD:C_0603_1608Metric", id="c"))
+    db.add(DbEntry(value="10k", footprint=line.footprint, id="r1"))
+    db.add(DbEntry(value="1k", footprint=line.footprint, id="r2"))
+    db.save()
+
+    def save(e):
+        assert db.update(e)
+        db.save()
+        return True
+
+    def heads(d):
+        return [head.text(0) for head, _ in d._groups.values()]
+
+    d = PickFromDbDialog(db, "", "", lambda e: True, None, manage=True, save=save)
+    d.show()
+    app.processEvents()
+    assert heads(d) == ["▼ 抵抗(2件)", "▼ コンデンサー(1件)", "▼ その他(1件)"]
+    assert d.selected_entry().id == "r1"
+    QTest.keyClick(d.list, Qt.Key_Down)
+    QTest.keyClick(d.list, Qt.Key_Down)                # 見出しはとばす
+    assert d.selected_entry().id == "c"
+
+    def click(i):
+        rect = d.list.visualItemRect(list(d._groups.values())[i][0])
+        QTest.mouseClick(d.list.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+    click(0)                                           # ほかの見出しを折りたたんでも、選んだ登録はそのまま
+    assert heads(d)[0] == "▶ 抵抗(2件)" and d.selected_entry().id == "c"
+    click(1)                                           # 選んだ登録の見出しを折りたたむと、選択を外す
+    assert d.selected_entry() is None and not d.btn_delete.isEnabled() and not d.btn_edit.isEnabled()
+    d.ed_search.setText("10k")                         # 検索では開いて出す
+    assert heads(d) == ["▼ 抵抗(1件)"] and d.selected_entry().id == "r1"
+    d.ed_search.clear()
+    click(1)
+
+    d.cb_kind.setCurrentText("その他")                 # 絞り込み → 種類を直すと「すべて」に戻る
+    assert heads(d) == ["▼ その他(1件)"] and d.selected_entry().id == "u"
+    d.btn_edit.click()
+    assert d.editor.cb_category.currentText() == "その他" and not d.cb_kind.isEnabled()
+    d.editor.edits["note"].setText("メモ")
+    d.btn_save.click()
+    assert next(e for e in db.entries if e.id == "u").category == ""  # 見分けただけの種類は書かない
+    d.btn_edit.click()
+    d.editor.cb_category.setCurrentText(ic)
+    d.btn_save.click()
+    assert next(e for e in PartsDB(db.path).entries if e.id == "u").kind == ic
+    assert d.cb_kind.currentText() == "すべて" and d.selected_entry().id == "u"
+    assert heads(d)[0] == f"▼ {ic}(1件)" and d.cb_kind.findText("その他") < 0
+    d.reject()
+
+    p = PickFromDbDialog(db, f"1k|{line.footprint}", "R1", lambda e: True, None)  # 部品に入れる画面
+    assert heads(p)[0] == f"▼ {SAME_HEAD}(1件)" and p.selected_entry().id == "r2" and p.include_names()
+    assert "▼ 抵抗(1件)" in heads(p)

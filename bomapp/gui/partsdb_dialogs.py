@@ -17,11 +17,16 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..core.grouping import CATEGORY_LABELS
 from ..core.partsdb import DbEntry, PartsDB
 from ..core.suppliers import supplier_choices, supplier_name
 
 BG_SAME = QBrush(QColor("#E8F5E9"))  # 同じ種類の登録(一覧の上に並べる)
 TEXT = QBrush(QColor("#1A1A1A"))
+BG_HEAD = QBrush(QColor("#DCE6F2"))  # 種類の見出し(部品の一覧と同じ色)
+TEXT_HEAD = QBrush(QColor("#1F3A5F"))
+SAME_HEAD = "選んだ部品と同じ部品(値とフットプリントが同じ)"
+ALL_KINDS = "すべて"
 
 
 def _price(e: DbEntry) -> str:
@@ -35,6 +40,7 @@ def _date(e: DbEntry) -> str:
 class EntryDetail(QWidget):
     """登録1件の中身(値・フットプリント・発注情報など)を並べて見せる。"""
     FIELDS = [("値", lambda e: e.value),
+              ("種類", lambda e: e.kind),
               ("フットプリント", lambda e: e.footprint or "(なし・手で追加した部品)"),
               ("サイズ", lambda e: e.display_size),
               ("名前", lambda e: e.display_name),
@@ -70,7 +76,7 @@ class EntryDetail(QWidget):
 class EntryEditor(QWidget):
     """登録1件の中身を書き換える欄(EntryDetail と同じ並び)。"""
     changed = Signal()
-    FIELDS = [("value", "値"), ("footprint", "フットプリント"), ("size", "サイズ"), ("name", "名前"),
+    FIELDS = [("value", "値"), ("category", "種類"), ("footprint", "フットプリント"), ("size", "サイズ"), ("name", "名前"),
               ("supplier", "発注先"), ("part_no", "販売コード"), ("unit_price", "単価"),
               ("product_name", "商品名"), ("url", "URL"), ("note", "メモ"), ("mpn", "メーカー型番"), ("manufacturer", "メーカー"), ("description", "説明")]
 
@@ -83,7 +89,13 @@ class EntryEditor(QWidget):
         self.edits: dict[str, QLineEdit] = {}
         self.cb_supplier = QComboBox()
         self.cb_supplier.currentIndexChanged.connect(lambda _: self.changed.emit())
+        self.cb_category = QComboBox()
+        self.cb_category.addItems(CATEGORY_LABELS)
+        self.cb_category.currentIndexChanged.connect(lambda _: self.changed.emit())
         for key, label in self.FIELDS:
+            if key == "category":
+                form.addRow(f"{label}:", self.cb_category)
+                continue
             if key == "supplier":
                 form.addRow(f"{label}:", self.cb_supplier)
                 continue
@@ -104,6 +116,7 @@ class EntryEditor(QWidget):
                           "description": e.description}.items():
             self.edits[key].setText(text)
             self.edits[key].setCursorPosition(0)
+        self.cb_category.setCurrentText(e.kind)
         self.cb_supplier.clear()
         for sid, name in supplier_choices(suppliers, [o.supplier]):
             self.cb_supplier.addItem(name, sid)
@@ -114,7 +127,7 @@ class EntryEditor(QWidget):
 
     def _values(self) -> dict[str, str]:
         return {k: ed.text().strip() for k, ed in self.edits.items()} | {
-            "supplier": self.cb_supplier.currentData() or ""}
+            "supplier": self.cb_supplier.currentData() or "", "category": self.cb_category.currentText()}
 
     def is_changed(self) -> bool:
         return self.entry is not None and self._values() != self._first
@@ -203,8 +216,9 @@ class RegisterDialog(QDialog):
 class PickFromDbDialog(QDialog):
     """「データベースから部品を登録する」: 登録した部品を選び、その情報を選んだ部品に入れる。
 
-    同じ種類(値とフットプリントが同じ)の登録を上に、ほかの登録もその下に全部出す。
-    検索欄で絞り込める。選んだ登録の中身は下に表示する。
+    同じ部品(値とフットプリントが同じ)の登録を上に、ほかの登録もその下に全部、種類(抵抗・コンデンサー
+    など)ごとの見出しを付けて出す(ユーザーの要望)。見出しを押すと折りたためる。
+    種類と検索欄で絞り込める。選んだ登録の中身は下に表示する。
     delete: 登録を部品データベースから消す関数(消したら True)。
 
     manage=True のときは「設定 → 部品データベースを開く」として使う: 登録を確かめて、直すか削除するだけで、
@@ -213,7 +227,7 @@ class PickFromDbDialog(QDialog):
     suppliers: 発注先の選択肢(設定の「発注先の一覧」)。
     """
 
-    COLS = ["", "値", "サイズ", "名前", "発注先", "販売コード", "単価", "登録日"]
+    COLS = ["値", "サイズ", "名前", "発注先", "販売コード", "単価", "登録日"]
 
     def __init__(self, db: PartsDB, key: str, target: str,
                  delete: Callable[[DbEntry], bool], parent=None, manage: bool = False,
@@ -221,11 +235,15 @@ class PickFromDbDialog(QDialog):
         super().__init__(parent)
         self.manage = manage
         self.setWindowTitle("部品データベース" if manage else "データベースから部品を登録する")
-        self.resize(860, 700 if manage else 640)
+        self.resize(860, 780 if manage else 740)
         self.db, self.key, self.delete = db, key, delete
         self.save, self.suppliers = save, list(suppliers or [])
         self.editing = False
         self._names_touched = False
+        self.collapsed: set[str] = set()  # 折りたたんだ見出し
+        # 見出し → その下の登録の行(見出しも登録も同じ段に並べ、折りたたむと行を隠す。
+        # 親子にすると、見出しを選べなくしたときに中の登録も選べなくなる)
+        self._groups: dict[str, tuple[QTreeWidgetItem, list[QTreeWidgetItem]]] = {}
 
         lay = QVBoxLayout(self)
         if manage:
@@ -242,6 +260,13 @@ class PickFromDbDialog(QDialog):
             lay.addWidget(where)
 
         row = QHBoxLayout()
+        row.addWidget(QLabel("種類で絞り込み:"))
+        self.cb_kind = QComboBox()
+        self.cb_kind.addItem(ALL_KINDS)
+        self.cb_kind.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.cb_kind.currentIndexChanged.connect(lambda _: self.refresh())
+        row.addWidget(self.cb_kind)
+        row.addSpacing(12)
         row.addWidget(QLabel("検索:"))
         self.ed_search = QLineEdit()
         self.ed_search.setPlaceholderText("値・名前・販売コード・発注先・商品名・メモなど")
@@ -253,13 +278,15 @@ class PickFromDbDialog(QDialog):
         self.list = QTreeWidget()
         self.list.setHeaderLabels(self.COLS)
         self.list.setRootIsDecorated(False)
+        self.list.setIndentation(0)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.list.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.list.header().setSectionResizeMode(3, QHeaderView.Stretch)
-        for c, wdt in {0: 80, 1: 120, 2: 70, 4: 90, 5: 110, 6: 70, 7: 120}.items():
+        self.list.header().setSectionResizeMode(2, QHeaderView.Stretch)
+        for c, wdt in {0: 160, 1: 70, 3: 90, 4: 110, 5: 70, 6: 120}.items():
             self.list.setColumnWidth(c, wdt)
         self.list.itemSelectionChanged.connect(self._on_select)
-        self.list.itemDoubleClicked.connect(lambda *_: self._accept_if_selected())
+        self.list.itemClicked.connect(self._on_click)
+        self.list.itemDoubleClicked.connect(lambda it, _: it.data(0, Qt.UserRole) and self._accept_if_selected())
         self.lbl_empty = QLabel("まだ登録された部品がありません。\n\n"
                                 "部品を選んで「この部品をデータベースに登録する」を押すと、ここに入ります。")
         self.lbl_empty.setAlignment(Qt.AlignCenter)
@@ -315,7 +342,6 @@ class PickFromDbDialog(QDialog):
             self.cb_names.hide()
             self.bb.button(QDialogButtonBox.Ok).hide()
             self.bb.button(QDialogButtonBox.Cancel).setText("閉じる")
-            self.list.setColumnHidden(0, True)  # 「同じ種類」の印は使わない
             self.btn_edit.setVisible(save is not None)
             # 検索欄で Enter を押しても、削除や「閉じる」が動かないようにする
             for b in (self.btn_delete, self.btn_edit, self.btn_discard, self.bb.button(QDialogButtonBox.Cancel)):
@@ -328,30 +354,87 @@ class PickFromDbDialog(QDialog):
             selected = self.selected_entry()
             select_id = selected.id if selected is not None else ""
         text = self.ed_search.text().strip().lower()
-        self.list.clear()
         entries = self.db.sorted_for(self.key)
+        kind = self._refresh_kinds(entries)
+        self.list.clear()
+        same_items, others = [], []
         for e in entries:
-            same = e.key == self.key
+            if kind != ALL_KINDS and e.kind != kind:
+                continue
             hay = " ".join([e.value, e.footprint, e.display_name, e.display_size,
                             supplier_name(e.order.supplier), e.order.part_no, e.order.product_name, e.order.note,
                             e.mpn, e.description]).lower()
             if text and text not in hay:
                 continue
-            it = QTreeWidgetItem(["同じ種類" if same else "", e.value, e.display_size,
-                                  e.display_name, supplier_name(e.order.supplier),
-                                  e.order.part_no, _price(e), _date(e)])
-            it.setData(0, Qt.UserRole, e.id)
-            it.setToolTip(1, e.footprint)
-            for c in range(len(self.COLS)):
-                it.setForeground(c, TEXT)
-                if same:
-                    it.setBackground(c, BG_SAME)
-            self.list.addTopLevelItem(it)
-            if e.id == select_id:
-                self.list.setCurrentItem(it)
+            (same_items if e.key == self.key else others).append(e)
+        groups = ([(SAME_HEAD, same_items)] if same_items else []) + self.db.by_kind(others)
+        first = None
+        self._groups = {}
+        for label, group in groups:
+            # 検索しているとき・選ぶ登録が中にあるときは、折りたたんでいても開く
+            opened = label not in self.collapsed or bool(text) or any(e.id == select_id for e in group)
+            head = QTreeWidgetItem()
+            head.setFlags(Qt.NoItemFlags)  # 選べない(矢印キーでもとばす)。クリックは _on_click に来る
+            head.setData(0, Qt.UserRole + 1, label)
+            self.list.addTopLevelItem(head)
+            head.setFirstColumnSpanned(True)
+            font = head.font(0)
+            font.setBold(True)
+            head.setFont(0, font)
+            head.setBackground(0, BG_HEAD)
+            head.setForeground(0, TEXT_HEAD)
+            rows: list[QTreeWidgetItem] = []
+            self._groups[label] = (head, rows)
+            for e in group:
+                it = QTreeWidgetItem([e.value, e.display_size, e.display_name, supplier_name(e.order.supplier),
+                                      e.order.part_no, _price(e), _date(e)])
+                it.setData(0, Qt.UserRole, e.id)
+                it.setToolTip(0, e.footprint)
+                for c in range(len(self.COLS)):
+                    it.setForeground(c, TEXT)
+                    if label == SAME_HEAD:
+                        it.setBackground(c, BG_SAME)
+                self.list.addTopLevelItem(it)
+                rows.append(it)
+                if e.id == select_id:
+                    self.list.setCurrentItem(it)
+                if opened and first is None:
+                    first = it
+            self._set_open(label, opened)
         self.stack.setCurrentWidget(self.lbl_empty if not entries else self.list)
-        if self.list.currentItem() is None and self.list.topLevelItemCount():
-            self.list.setCurrentItem(self.list.topLevelItem(0))
+        if self.list.currentItem() is None and first is not None:
+            self.list.setCurrentItem(first)
+        self._on_select()
+
+    def _refresh_kinds(self, entries: list[DbEntry]) -> str:
+        """「種類で絞り込み」の選択肢を、登録のある種類だけにする。戻り値はいまの選択。"""
+        labels = [ALL_KINDS] + [label for label, _ in self.db.by_kind(entries)]
+        now = self.cb_kind.currentText()
+        if [self.cb_kind.itemText(i) for i in range(self.cb_kind.count())] != labels:
+            self.cb_kind.blockSignals(True)
+            self.cb_kind.clear()
+            self.cb_kind.addItems(labels)
+            self.cb_kind.setCurrentText(now if now in labels else ALL_KINDS)
+            self.cb_kind.blockSignals(False)
+        return self.cb_kind.currentText()
+
+    def _set_open(self, label: str, opened: bool):
+        head, rows = self._groups[label]
+        for it in rows:
+            it.setHidden(not opened)
+        head.setText(0, f"{'▼' if opened else '▶'} {label}({len(rows)}件)")
+
+    def _on_click(self, item: QTreeWidgetItem, _col: int = 0):
+        """見出しをクリックしたら、折りたたむ・開く。"""
+        label = item.data(0, Qt.UserRole + 1)
+        if label not in self._groups:
+            return
+        rows = self._groups[label][1]
+        opened = rows[0].isHidden()
+        (self.collapsed.discard if opened else self.collapsed.add)(label)
+        if not opened and any(it is self.list.currentItem() for it in rows):
+            self.list.setCurrentItem(None)  # 見えない登録を選んだままにしない
+        self._set_open(label, opened)
         self._on_select()
 
     def selected_entry(self) -> DbEntry | None:
@@ -390,7 +473,7 @@ class PickFromDbDialog(QDialog):
         self.btn_save.setVisible(on)
         self.btn_discard.setVisible(on)
         self.btn_save.setDefault(on)
-        for w in (self.list, self.ed_search):  # 直している間は、ほかの登録に移らない
+        for w in (self.list, self.ed_search, self.cb_kind):  # 直している間は、ほかの登録に移らない
             w.setEnabled(not on)
         self.btn_delete.setEnabled(not on and self.selected_entry() is not None)
         # 入力欄のほうが背が高いので、小さい画面では広がる。終わったら元の大きさに戻す
@@ -422,6 +505,8 @@ class PickFromDbDialog(QDialog):
         if not self.save(e):  # 書けなければ、入力を残したまま続ける
             return False
         self._end_edit()
+        if self.cb_kind.currentText() not in (ALL_KINDS, e.kind):
+            self.cb_kind.setCurrentText(ALL_KINDS)  # 種類を変えたら、絞り込みで隠れないようにする
         self.refresh(e.id)
         return True
 

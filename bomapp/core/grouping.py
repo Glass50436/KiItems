@@ -116,6 +116,31 @@ def category_of(ref: str) -> tuple[int, str]:
 CATEGORY_LABELS: list[str] = [label for _, label in CATEGORIES] + [OTHER_CATEGORY]
 
 
+# フットプリントのライブラリ名(「:」の前)の先頭 → 分類。番号が分からない部品の分類を見分けるのに使う。
+# Package_TO_SOT_SMD などは IC もトランジスタもあるので入れない
+_FOOTPRINT_CATEGORIES: list[tuple[tuple[str, ...], str]] = [
+    (("resistor_", "potentiometer_"), "R"),
+    (("capacitor_",), "C"),
+    (("inductor_",), "L"),
+    (("diode_", "led_"), "D"),
+    (("crystal", "oscillator"), "Y"),
+    (("fuse",), "F"),
+    (("button_switch_",), "SW"),
+    (("connector", "terminalblock"), "J"),
+    (("package_dip", "package_so", "package_qfp", "package_dfn_qfn", "package_bga", "package_lga",
+      "package_csp", "package_lcc"), "U"),
+]
+
+
+def category_from_footprint(footprint: str) -> str:
+    """フットプリントから分類の見出しを見分ける。分からなければ「その他」。"""
+    lib = footprint.split(":", 1)[0].lower() if ":" in footprint else ""
+    for prefixes, ref in _FOOTPRINT_CATEGORIES:
+        if lib.startswith(prefixes):
+            return category_of(ref)[1]
+    return OTHER_CATEGORY
+
+
 def line_category(ref: str, line: BomLine) -> tuple[int, str]:
     """行の分類。手で追加した部品は、追加したときに選んだ分類。"""
     if line.category in CATEGORY_LABELS:
