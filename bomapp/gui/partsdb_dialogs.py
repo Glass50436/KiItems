@@ -1,30 +1,30 @@
-"""部品データベースの画面。
+"""部品ライブラリの画面。
 
-- RegisterDialog: 「この部品をデータベースに登録する」で、登録する内容を見せて確かめる。
-- PickFromDbDialog: 「データベースから部品を登録する」で、登録した部品を選ぶ(内容も見せる)。
+- RegisterDialog: 「この部品をライブラリに登録する」で、登録する内容を見せて確かめる。
+- PickFromDbDialog: 「ライブラリから部品情報を入力」で、登録した部品を選ぶ(内容も見せる)。
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QStackedWidget,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton,
+    QStackedWidget, QTableWidget, QTableWidgetItem,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..core.grouping import CATEGORY_LABELS
+from ..core.models import part_no_left_behind
 from ..core.partsdb import DbEntry, PartsDB
 from ..core.suppliers import supplier_choices, supplier_name
+from .theme import brush, set_style
 
-BG_SAME = QBrush(QColor("#E8F5E9"))  # 同じ種類の登録(一覧の上に並べる)
-TEXT = QBrush(QColor("#1A1A1A"))
-BG_HEAD = QBrush(QColor("#DCE6F2"))  # 種類の見出し(部品の一覧と同じ色)
-TEXT_HEAD = QBrush(QColor("#1F3A5F"))
 SAME_HEAD = "選んだ部品と同じ部品(値とフットプリントが同じ)"
 ALL_KINDS = "すべて"
 
@@ -88,7 +88,7 @@ class EntryEditor(QWidget):
         self.entry: DbEntry | None = None
         self.edits: dict[str, QLineEdit] = {}
         self.cb_supplier = QComboBox()
-        self.cb_supplier.currentIndexChanged.connect(lambda _: self.changed.emit())
+        self.cb_supplier.currentIndexChanged.connect(self._on_supplier)
         self.cb_category = QComboBox()
         self.cb_category.addItems(CATEGORY_LABELS)
         self.cb_category.currentIndexChanged.connect(lambda _: self.changed.emit())
@@ -104,6 +104,14 @@ class EntryEditor(QWidget):
             self.edits[key] = ed
             form.addRow(f"{label}:", ed)
         self.edits["unit_price"].setPlaceholderText("円(数字だけ)")
+
+    def _on_supplier(self, _index: int):
+        """秋月電子からほかのお店にしたら、販売コードを消す(書き直した販売コードは残す)。部品の一覧と同じ。"""
+        ed = self.edits.get("part_no")
+        if self.entry is not None and ed is not None and ed.text().strip() == self.entry.order.part_no \
+                and part_no_left_behind(self.entry.order.supplier, self.cb_supplier.currentData() or ""):
+            ed.clear()
+        self.changed.emit()
 
     def set_entry(self, e: DbEntry, suppliers: list[str]):
         self.entry = None  # 入れている間は「変わった」と数えない
@@ -147,17 +155,83 @@ class EntryEditor(QWidget):
         return self.entry.edited(**{**v, "unit_price": price})
 
 
+def _show_product(it: QTreeWidgetItem, col: int, e: DbEntry):
+    """一覧の「商品名」のマス(ユーザーの要望)。空なら、書き換えた名前を薄い色で出す
+    (1.3.0 までは、お店の商品のタイトルが名前に入っていたため)。長い分は、マウスを合わせると出す。"""
+    product = e.order.product_name
+    name = e.order.name if e.order.name != e.value else ""
+    it.setText(col, product or name)
+    it.setForeground(col, brush("text" if product else "name_only"))
+    it.setToolTip(col, product or (f"商品名は未入力です。名前: {name}" if name else ""))
+
+
+def entry_changes(old: DbEntry, new: DbEntry) -> list[tuple[str, str, str]]:
+    """上書きで変わる項目(項目の名前・今の内容・上書き後の内容)。空なら ""。"""
+    rows = [(name, get(old) or "", get(new) or "") for name, get in EntryDetail.FIELDS]
+    return [r for r in rows if r[1] != r[2]]
+
+
+class OverwriteDialog(QDialog):
+    """ライブラリの登録に上書きする前の確認。変わる項目だけを、今の内容と並べて見せる(ユーザーの要望)。"""
+
+    def __init__(self, old: DbEntry, new: DbEntry, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ライブラリの登録に上書き")
+        self.changes = entry_changes(old, new)
+        self.resize(720, 200 + 40 * len(self.changes))
+        lay = QVBoxLayout(self)
+        name = old.order.product_name or old.display_name
+        head = QLabel(f"{_date(old)} に登録した「{name}」に上書きします。\n"
+                      + (f"次の {len(self.changes)} 項目が変わります。" if self.changes
+                         else "内容は同じです。登録日だけが今日に変わります。"))
+        head.setTextFormat(Qt.PlainText)
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        self.table = QTableWidget(len(self.changes), 3)
+        self.table.setHorizontalHeaderLabels(["項目", "今の内容", "上書き後"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.setFocusPolicy(Qt.NoFocus)
+        self.table.setColumnWidth(0, 110)
+        for c in (1, 2):
+            self.table.horizontalHeader().setSectionResizeMode(c, QHeaderView.Stretch)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)  # 長い内容は折り返す
+        for r, (label, before, after) in enumerate(self.changes):
+            lost = bool(before) and after in ("", supplier_name(""))  # 発注先は、空だと「未設定」
+            for c, text in enumerate((label, before or "(空)", after or "(空になります)")):
+                it = QTableWidgetItem(text)
+                it.setToolTip(text)
+                it.setForeground(brush("danger" if c == 2 and lost else "text"))
+                self.table.setItem(r, c, it)
+        self.table.setVisible(bool(self.changes))
+        lay.addWidget(self.table, 1)
+        lay.addWidget(QLabel("上書きすると、元の内容には戻せません。"))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("上書きする")
+        bb.button(QDialogButtonBox.Cancel).setText("戻る")
+        bb.button(QDialogButtonBox.Ok).setAutoDefault(False)
+        bb.button(QDialogButtonBox.Cancel).setDefault(True)  # Enter で誤って上書きしない
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+
 class RegisterDialog(QDialog):
-    """「この部品をデータベースに登録する」: 登録する内容を見せて、確かめてから登録する。
-    メモはここで書き換えられる(ユーザーの要望)。結果は note()。部品リストのほうのメモは変えない。"""
+    """「この部品をライブラリに登録する」: 登録する内容を見せて、確かめてから登録する。
+    メモはここで書き換えられる(ユーザーの要望)。結果は note()。部品リストのほうのメモは変えない。
+    同じ種類の登録がすでにあれば、新しく足すか、選んだ1つに上書きするかを選べる(1.8.0、ユーザーの要望)。
+    上書きする登録は overwrite()。"""
 
     def __init__(self, entry: DbEntry, target: str, same_kind: list[DbEntry], db_path: str,
                  parent=None):
         super().__init__(parent)
-        self.setWindowTitle("この部品をデータベースに登録する")
-        self.resize(560, 700 if same_kind else 560)
+        self.setWindowTitle("この部品をライブラリに登録する")
+        self.entry = entry
+        self.same_kind = list(same_kind)
+        self.resize(740 if same_kind else 560, 760 if same_kind else 560)
         lay = QVBoxLayout(self)
-        head = QLabel(f"{target} の情報を、部品データベースに登録します。\n"
+        head = QLabel(f"{target} の情報を、部品ライブラリに登録します。\n"
                       "リファレンス(R1 など)は登録しません。")
         head.setWordWrap(True)
         lay.addWidget(head)
@@ -171,39 +245,52 @@ class RegisterDialog(QDialog):
 
         if same_kind:
             note = QLabel(f"同じ種類(値とフットプリントが同じ)の部品が、すでに {len(same_kind)} 件"
-                          "登録されています。今回の登録は、別の登録として残ります。")
+                          "登録されています。")
             note.setWordWrap(True)
-            note.setStyleSheet("color: #8A5A00;")
+            set_style(note, "color: @warn;")
             lay.addWidget(note)
-            lst = QTreeWidget()
-            lst.setHeaderLabels(["名前", "発注先", "販売コード", "単価", "登録日"])
+            self.rb_new = QRadioButton("新しい登録として追加する")
+            self.rb_over = QRadioButton("すでにある登録に上書きする(下の一覧から1つ選びます)")
+            self.rb_new.setChecked(True)
+            lay.addWidget(self.rb_new)
+            lay.addWidget(self.rb_over)
+            lst = self.lst_same = QTreeWidget()
+            lst.setHeaderLabels(["商品名", "発注先", "販売コード", "単価", "メモ", "登録日"])
             lst.setRootIsDecorated(False)
             lst.setSelectionMode(QAbstractItemView.NoSelection)
             lst.setMaximumHeight(120)
             for e in same_kind:
-                lst.addTopLevelItem(QTreeWidgetItem(
-                    [e.display_name, supplier_name(e.order.supplier), e.order.part_no,
-                     _price(e), _date(e)]))
+                it = QTreeWidgetItem(["", supplier_name(e.order.supplier), e.order.part_no,
+                                      _price(e), e.order.note, _date(e)])
+                _show_product(it, 0, e)
+                it.setToolTip(4, e.order.note)
+                lst.addTopLevelItem(it)
+            for c, wdt in {1: 80, 2: 90, 3: 60, 4: 120, 5: 135}.items():
+                lst.setColumnWidth(c, wdt)
+            lst.header().setStretchLastSection(False)
             lst.header().setSectionResizeMode(0, QHeaderView.Stretch)
+            lst.itemSelectionChanged.connect(self._update_ok)
+            self.rb_over.toggled.connect(self._on_mode)
             lay.addWidget(lst)
 
-        where = QLabel(f"部品データベース: {db_path}")
+        where = QLabel(f"部品ライブラリ: {db_path}")
         where.setWordWrap(True)
-        where.setStyleSheet("color: #666; font-size: 11px;")
+        set_style(where, "color: @hint; font-size: 11px;")
         lay.addWidget(where)
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 8, 0, 8)
         row.addWidget(QLabel("メモ:"))
         self.ed_note = QLineEdit(entry.order.note)
-        self.ed_note.setPlaceholderText("データベースに残すメモ(空でもかまいません)")
+        self.ed_note.setPlaceholderText("ライブラリに残すメモ(空でもかまいません)")
         self.ed_note.setClearButtonEnabled(True)
         row.addWidget(self.ed_note, 1)
         lay.addLayout(row)
         lay.addStretch(1)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("登録する")
+        self.btn_ok = bb.button(QDialogButtonBox.Ok)
+        self.btn_ok.setText("登録する")
         bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -212,33 +299,148 @@ class RegisterDialog(QDialog):
     def note(self) -> str:
         return self.ed_note.text().strip()
 
+    def overwrite(self) -> DbEntry | None:
+        """上書きする登録。新しい登録として足すとき・まだ選んでいないときは None。"""
+        if not self.same_kind or not self.rb_over.isChecked():
+            return None
+        items = self.lst_same.selectedItems()
+        return self.same_kind[self.lst_same.indexOfTopLevelItem(items[0])] if items else None
+
+    def _on_mode(self, over: bool):
+        """「上書きする」のときだけ、一覧の登録を選べる。1件しかなければ、それを選んでおく。"""
+        self.lst_same.setSelectionMode(
+            QAbstractItemView.SingleSelection if over else QAbstractItemView.NoSelection)
+        self.lst_same.clearSelection()
+        if over and len(self.same_kind) == 1:
+            self.lst_same.topLevelItem(0).setSelected(True)
+        self._update_ok()
+
+    def _update_ok(self):
+        over = self.rb_over.isChecked()
+        self.btn_ok.setText("変更点を確認…" if over else "登録する")
+        self.btn_ok.setEnabled(not over or self.overwrite() is not None)
+
+    def accept(self):
+        if self.same_kind and self.rb_over.isChecked():
+            e = self.overwrite()
+            if e is None:
+                return
+            new = replace(self.entry, order=replace(self.entry.order, note=self.note()))
+            if not OverwriteDialog(e, new, self).exec():
+                return
+        super().accept()
+
+
+class ChooseEntryDialog(QDialog):
+    """「部品リストを部品ライブラリから一括で反映する」で、候補が2件以上ある部品に、どれを入れるかを聞く
+    (部品の種類ごとに1回。ユーザーの要望)。
+
+    閉じ方は exec() の戻り値: Accepted=選んだ登録(entry())を入れる、SKIP=この部品には入れない、
+    Rejected=一括の反映をやめる(何も変えない)。
+    """
+    SKIP = 2
+
+    def __init__(self, target: str, what: str, entries: list[DbEntry], number: int, total: int,
+                 parent=None):
+        super().__init__(parent)
+        self.entries = list(entries)
+        self.setWindowTitle(f"部品ライブラリから一括で反映({number} / {total})")
+        self.resize(820, 680)
+        lay = QVBoxLayout(self)
+        head = QLabel(f"{what}\n{target}")
+        head.setTextFormat(Qt.PlainText)
+        head.setWordWrap(True)
+        head.setStyleSheet("font-weight: bold;")
+        lay.addWidget(head)
+        lay.addWidget(QLabel(f"この部品の登録が {len(entries)} 件あります。入れる登録を選んでください。"))
+
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(["商品名", "発注先", "販売コード", "単価", "メモ", "登録日"])
+        self.list.setRootIsDecorated(False)
+        for e in entries:
+            it = QTreeWidgetItem(["", supplier_name(e.order.supplier), e.order.part_no,
+                                  _price(e), e.order.note, _date(e)])
+            _show_product(it, 0, e)
+            it.setToolTip(4, e.order.note)
+            self.list.addTopLevelItem(it)
+        for c, wdt in {1: 90, 2: 100, 3: 70, 4: 150, 5: 135}.items():
+            self.list.setColumnWidth(c, wdt)
+        self.list.header().setStretchLastSection(False)
+        self.list.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.list.setMinimumHeight(190)  # 下の内容が長くても、数件は見えるように(ユーザーの要望)
+        lay.addWidget(self.list, 1)
+
+        box = QGroupBox("選んだ登録の内容")
+        bl = QVBoxLayout(box)
+        self.detail = EntryDetail()
+        bl.addWidget(self.detail)
+        lay.addWidget(box)
+
+        row = QHBoxLayout()
+        cancel = QPushButton("一括の反映をやめる")
+        cancel.setToolTip("ここまでに選んだものも入れずに、部品リストを変えないで閉じます")
+        cancel.clicked.connect(self.reject)
+        skip = QPushButton("この部品には入れない")
+        skip.clicked.connect(lambda: self.done(self.SKIP))
+        ok = QPushButton("この内容を入れる")
+        ok.clicked.connect(self.accept)
+        for b in (cancel, skip):
+            b.setAutoDefault(False)
+        ok.setDefault(True)
+        row.addWidget(cancel)
+        row.addStretch(1)
+        row.addWidget(skip)
+        row.addWidget(ok)
+        lay.addLayout(row)
+
+        self.list.currentItemChanged.connect(lambda *_: self.detail.show_entry(self.entry()))
+        self.list.itemDoubleClicked.connect(lambda *_: self.accept())
+        self.list.setCurrentItem(self.list.topLevelItem(0))  # 最初は、いちばん新しい登録
+
+    def entry(self) -> DbEntry:
+        return self.entries[max(0, self.list.indexOfTopLevelItem(self.list.currentItem()))]
+
+
+class _EntryList(QTreeWidget):
+    """登録の一覧。見出しをすばやく続けて押しても、押すたびに開閉する(部品の一覧の BomTree と同じ)。"""
+
+    def mouseDoubleClickEvent(self, e):
+        item = self.itemAt(e.position().toPoint())
+        if item is not None and not item.data(0, Qt.UserRole):  # 見出し(登録の ID がない)
+            self.mousePressEvent(e)  # ダブルクリックにすると itemClicked が出ない
+            return
+        super().mouseDoubleClickEvent(e)
+
 
 class PickFromDbDialog(QDialog):
-    """「データベースから部品を登録する」: 登録した部品を選び、その情報を選んだ部品に入れる。
+    """「ライブラリから部品情報を入力」: 登録した部品を選び、その情報を選んだ部品に入れる。
 
     同じ部品(値とフットプリントが同じ)の登録を上に、ほかの登録もその下に全部、種類(抵抗・コンデンサー
     など)ごとの見出しを付けて出す(ユーザーの要望)。見出しを押すと折りたためる。
     種類と検索欄で絞り込める。選んだ登録の中身は下に表示する。
-    delete: 登録を部品データベースから消す関数(消したら True)。
+    delete: 登録を部品ライブラリから消す関数(消したら True)。
 
-    manage=True のときは「設定 → 部品データベースを開く」として使う: 登録を確かめて、直すか削除するだけで、
+    manage=True のときは「ツール → 部品ライブラリを開く」として使う: 登録を確かめて、直すか削除するだけで、
     部品には入れない(「この内容を入れる」「名前・サイズも入れる」は出さない)。
     save: 直した登録を書き込む関数(書けたら True)。「部品情報の編集」で使う(ユーザーの要望)。
     suppliers: 発注先の選択肢(設定の「発注先の一覧」)。
+    open_folder: 右上の「フォルダを開く」。渡すと、右上に「場所を設定」と並べて出す(ユーザーの指定)。
+    「場所を設定」を押すと CHANGE_PLACE で閉じるので、呼んだほうで場所を決めて開き直す。
     kind: 選んだ部品の種類。最初はこの種類に絞り込む(ユーザーの要望)。登録がない種類なら「すべて」。
     """
 
-    COLS = ["値", "サイズ", "名前", "発注先", "販売コード", "単価", "登録日"]
+    CHANGE_PLACE = 2  # exec() の戻り値: 部品ライブラリの場所を変える
+    COLS = ["値", "サイズ", "商品名", "発注先", "販売コード", "単価", "メモ", "登録日"]
 
     def __init__(self, db: PartsDB, key: str, target: str,
                  delete: Callable[[DbEntry], bool], parent=None, manage: bool = False,
                  save: Callable[[DbEntry], bool] | None = None, suppliers: list[str] | None = None,
-                 kind: str = ""):
+                 kind: str = "", open_folder: Callable[[], None] | None = None):
         super().__init__(parent)
         self.manage = manage
         self.kind = kind
-        self.setWindowTitle("部品データベース" if manage else "データベースから部品を登録する")
-        self.resize(860, 780 if manage else 740)
+        self.setWindowTitle("部品ライブラリ" if manage else "ライブラリから部品情報を入力")
+        self.resize(1000, 780 if manage else 740)
         self.db, self.key, self.delete = db, key, delete
         self.save, self.suppliers = save, list(suppliers or [])
         self.editing = False
@@ -250,17 +452,35 @@ class PickFromDbDialog(QDialog):
 
         lay = QVBoxLayout(self)
         if manage:
-            head = QLabel("部品データベースに登録した部品です。選ぶと、下に内容が出ます。\n"
-                          "「部品情報の編集」で内容を直せます。不要な登録は「データベースから削除」で消せます。")
+            head = QLabel("部品ライブラリに登録した部品です。選ぶと、下に内容が出ます。\n"
+                          "「部品情報の編集」で内容を直せます。不要な登録は「ライブラリから削除」で消せます。")
         else:
-            head = QLabel(f"部品データベースから登録を選ぶと、その情報を {target} に入れます。")
+            head = QLabel(f"部品ライブラリから登録を選ぶと、その情報を {target} に入れます。")
         head.setWordWrap(True)
-        lay.addWidget(head)
+        top, texts, self.place_buttons = QHBoxLayout(), QVBoxLayout(), []
+        texts.addWidget(head)
         if manage:
-            where = QLabel(f"部品データベース: {db.path}")
+            where = QLabel(f"部品ライブラリ: {db.path}")
             where.setWordWrap(True)
-            where.setStyleSheet("color: #666; font-size: 11px;")
-            lay.addWidget(where)
+            set_style(where, "color: @hint; font-size: 11px;")
+            texts.addWidget(where)
+        top.addLayout(texts, 1)
+        if open_folder is not None:
+            b_place = QPushButton("場所を設定…")
+            b_place.setToolTip("部品ライブラリの場所を変えます(Google ドライブの部品ライブラリに参加する・"
+                               "このパソコンだけで使う など)")
+            b_place.clicked.connect(lambda: self.done(self.CHANGE_PLACE))
+            b_folder = QPushButton("フォルダを開く")
+            b_folder.setToolTip("部品ライブラリのファイルがあるフォルダを、エクスプローラーで開きます")
+            b_folder.clicked.connect(lambda: open_folder())
+            self.place_buttons = [b_place, b_folder]
+            side = QVBoxLayout()
+            for b in self.place_buttons:
+                b.setAutoDefault(False)
+                side.addWidget(b)
+            top.addSpacing(12)
+            top.addLayout(side)
+        lay.addLayout(top)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("種類で絞り込み:"))
@@ -278,23 +498,23 @@ class PickFromDbDialog(QDialog):
         row.addWidget(self.ed_search, 1)
         lay.addLayout(row)
 
-        self.list = QTreeWidget()
+        self.list = _EntryList()
         self.list.setHeaderLabels(self.COLS)
         self.list.setRootIsDecorated(False)
         self.list.setIndentation(0)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.list.header().setStretchLastSection(False)  # 余った幅は商品名に
         self.list.header().setSectionResizeMode(2, QHeaderView.Stretch)
-        for c, wdt in {0: 160, 1: 70, 3: 90, 4: 110, 5: 70, 6: 120}.items():
+        for c, wdt in {0: 140, 1: 70, 3: 90, 4: 110, 5: 70, 6: 150, 7: 135}.items():
             self.list.setColumnWidth(c, wdt)
         self.list.itemSelectionChanged.connect(self._on_select)
         self.list.itemClicked.connect(self._on_click)
         self.list.itemDoubleClicked.connect(lambda it, _: it.data(0, Qt.UserRole) and self._accept_if_selected())
         self.lbl_empty = QLabel("まだ登録された部品がありません。\n\n"
-                                "部品を選んで「この部品をデータベースに登録する」を押すと、ここに入ります。")
+                                "部品を選んで「この部品をライブラリに登録する」を押すと、ここに入ります。")
         self.lbl_empty.setAlignment(Qt.AlignCenter)
-        self.lbl_empty.setStyleSheet(
-            "QLabel { color: #6B7280; background: #FFFFFF; border: 1px solid #C7CBD1; }")
+        set_style(self.lbl_empty, "QLabel { color: @sub; background: @base; border: 1px solid @border; }")
         self.stack = QStackedWidget()
         self.stack.addWidget(self.list)
         self.stack.addWidget(self.lbl_empty)
@@ -317,20 +537,23 @@ class PickFromDbDialog(QDialog):
         lay.addWidget(self.cb_names)
 
         bottom = QHBoxLayout()
-        self.btn_delete = QPushButton("データベースから削除")
-        self.btn_delete.setToolTip("選んだ登録を、部品データベースから消します")
+        self.btn_delete = QPushButton("ライブラリから削除")
+        self.btn_delete.setToolTip("選んだ登録を、部品ライブラリから消します")
         self.btn_delete.clicked.connect(self._delete)
         bottom.addWidget(self.btn_delete)
         self.btn_edit = QPushButton("部品情報の編集")
         self.btn_edit.setToolTip("選んだ登録の内容を書き換えます")
         self.btn_edit.clicked.connect(self._start_edit)
+        self.btn_url = QPushButton("URLを開く")  # 部品情報の編集の右隣(ユーザーの指定)
+        self.btn_url.setToolTip("選んだ登録のURLを、ブラウザで開きます")
+        self.btn_url.clicked.connect(self._open_url)
         self.btn_save = QPushButton("保存")
-        self.btn_save.setToolTip("書き換えた内容を、部品データベースに保存します")
+        self.btn_save.setToolTip("書き換えた内容を、部品ライブラリに保存します")
         self.btn_save.clicked.connect(self._save_edit)
         self.btn_discard = QPushButton("変更内容を破棄")
         self.btn_discard.setToolTip("書き換えた内容を捨てて、元の内容に戻します")
         self.btn_discard.clicked.connect(self._end_edit)
-        for b in (self.btn_edit, self.btn_save, self.btn_discard):
+        for b in (self.btn_edit, self.btn_url, self.btn_save, self.btn_discard):
             b.hide()
             bottom.addWidget(b)
         bottom.addStretch(1)
@@ -346,8 +569,9 @@ class PickFromDbDialog(QDialog):
             self.bb.button(QDialogButtonBox.Ok).hide()
             self.bb.button(QDialogButtonBox.Cancel).setText("閉じる")
             self.btn_edit.setVisible(save is not None)
+            self.btn_url.show()
             # 検索欄で Enter を押しても、削除や「閉じる」が動かないようにする
-            for b in (self.btn_delete, self.btn_edit, self.btn_discard, self.bb.button(QDialogButtonBox.Cancel)):
+            for b in (self.btn_delete, self.btn_edit, self.btn_url, self.btn_discard, self.bb.button(QDialogButtonBox.Cancel)):
                 b.setAutoDefault(False)
         self._refresh_kinds(self.db.entries)
         if self.cb_kind.findText(kind) >= 0:
@@ -388,19 +612,21 @@ class PickFromDbDialog(QDialog):
             font = head.font(0)
             font.setBold(True)
             head.setFont(0, font)
-            head.setBackground(0, BG_HEAD)
-            head.setForeground(0, TEXT_HEAD)
+            head.setBackground(0, brush("cat"))
+            head.setForeground(0, brush("cat_text"))
             rows: list[QTreeWidgetItem] = []
             self._groups[label] = (head, rows)
             for e in group:
-                it = QTreeWidgetItem([e.value, e.display_size, e.display_name, supplier_name(e.order.supplier),
-                                      e.order.part_no, _price(e), _date(e)])
+                it = QTreeWidgetItem([e.value, e.display_size, "", supplier_name(e.order.supplier),
+                                      e.order.part_no, _price(e), e.order.note, _date(e)])
                 it.setData(0, Qt.UserRole, e.id)
                 it.setToolTip(0, e.footprint)
                 for c in range(len(self.COLS)):
-                    it.setForeground(c, TEXT)
+                    it.setForeground(c, brush("text"))
                     if label == SAME_HEAD:
-                        it.setBackground(c, BG_SAME)
+                        it.setBackground(c, brush("row_same"))
+                _show_product(it, self.COLS.index("商品名"), e)
+                it.setToolTip(self.COLS.index("メモ"), e.order.note)
                 self.list.addTopLevelItem(it)
                 rows.append(it)
                 if e.id == select_id:
@@ -461,9 +687,21 @@ class PickFromDbDialog(QDialog):
         self.bb.button(QDialogButtonBox.Ok).setEnabled(e is not None)
         self.btn_delete.setEnabled(e is not None)
         self.btn_edit.setEnabled(e is not None)
+        self.btn_url.setEnabled(self._web_url().isValid())
         if e is not None and not self._names_touched:
             # 同じ種類なら名前・サイズもそのまま使える。違う種類の名前は入れないのが安全
             self.cb_names.setChecked(e.key == self.key)
+
+    def _web_url(self) -> QUrl:
+        """選んだ登録のURL。ホームページのURLでなければ空(共有のデータなので、ファイルなどは開かない)。"""
+        e = self.selected_entry()
+        url = QUrl.fromUserInput(e.order.url.strip()) if e is not None and e.order.url.strip() else QUrl()
+        return url if url.scheme() in ("http", "https") else QUrl()
+
+    def _open_url(self):
+        url = self._web_url()
+        if url.isValid():
+            QDesktopServices.openUrl(url)
 
     def _accept_if_selected(self):
         if self.selected_entry() is not None and not self.manage:
@@ -478,10 +716,11 @@ class PickFromDbDialog(QDialog):
         (self.editor if on else self.detail).show()
         self.box.setTitle("登録の内容を編集" if on else "選んだ登録の内容")
         self.btn_edit.setVisible(not on)
+        self.btn_url.setVisible(not on)
         self.btn_save.setVisible(on)
         self.btn_discard.setVisible(on)
         self.btn_save.setDefault(on)
-        for w in (self.list, self.ed_search, self.cb_kind):  # 直している間は、ほかの登録に移らない
+        for w in (self.list, self.ed_search, self.cb_kind, *self.place_buttons):  # 直している間は、ほかの登録に移らない
             w.setEnabled(not on)
         self.btn_delete.setEnabled(not on and self.selected_entry() is not None)
         # 入力欄のほうが背が高いので、小さい画面では広がる。終わったら元の大きさに戻す
@@ -540,8 +779,8 @@ class PickFromDbDialog(QDialog):
             return
         sup = supplier_name(e.order.supplier) if e.order.supplier else "発注先なし"
         ans = QMessageBox.question(
-            self, "データベースから削除",
-            f"次の登録を、部品データベースから削除しますか?\n\n"
+            self, "ライブラリから削除",
+            f"次の登録を、部品ライブラリから削除しますか?\n\n"
             f"  値: {e.value}   サイズ: {e.display_size or '-'}\n"
             f"  名前: {e.display_name}\n"
             f"  発注先: {sup}   販売コード: {e.order.part_no or '-'}\n"

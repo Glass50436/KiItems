@@ -70,7 +70,7 @@ class UpdateDialog(QDialog):
         lay.addLayout(row)
         if self.can_install:
             self.info.setText("「更新する」を押すと、ダウンロードしたあとで KiItems を閉じて入れ替え、もう一度起動します。"
-                              "部品リスト・設定・部品データベースはそのまま残ります。")
+                              "部品リスト・設定・部品ライブラリはそのまま残ります。")
         self.relay = UpdateRelay(self)
         self.relay.progress.connect(self._on_progress)
         self.relay.downloaded.connect(self._on_downloaded)

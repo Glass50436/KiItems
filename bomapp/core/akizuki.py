@@ -1,7 +1,8 @@
 """秋月電子の商品ページから、商品名・販売コード・金額を読む(ユーザーの要望)。
 
-使うのは、表の「URL」に秋月電子の商品ページのURLを入れたとき(と右クリックで取り直したとき)だけ。
-その1ページを1回読むだけで、まとめて読んだり、自動で巡回したりはしない。
+使うのは、表の「URL」に秋月電子の商品ページのURLを入れたとき(と右クリックで取り直したとき)と、
+テンプレートから部品リストを作って単価を確かめるとき(price_check.py。ユーザーの要望)だけ。
+単価を確かめるときは、そのリストにある商品だけを、間を空けて1つずつ読む。自動で巡回はしない。
 (秋月電子の robots.txt は巡回を禁止していない。利用規約は、個人的・非商業的な目的以外での
 サイトの内容の使用・複製を認めていないので、団体内で発注を管理する範囲で使う)
 
@@ -27,7 +28,11 @@ USER_AGENT = "KiItems (parts order list tool)"
 
 
 class AkizukiError(Exception):
-    """商品ページを読めなかった(画面に出す文)。"""
+    """商品ページを読めなかった(画面に出す文)。gone: 商品のページがなくなっている(404・410)。"""
+
+    def __init__(self, message: str, gone: bool = False):
+        super().__init__(message)
+        self.gone = gone
 
 
 @dataclass
@@ -138,7 +143,7 @@ def fetch_product(url: str, timeout: float = TIMEOUT) -> AkizukiProduct:
             charset = res.headers.get_content_charset() or "utf-8"
             page = res.read().decode(charset, errors="replace")
     except Exception as ex:  # 通信できない・ページがない など
-        raise AkizukiError(f"秋月電子のページを読めませんでした({ex})。") from ex
+        raise AkizukiError(f"秋月電子のページを読めませんでした({ex})。", gone=getattr(ex, "code", None) in (404, 410)) from ex
     p = parse_product_page(page)
     if not (p.title or p.code or p.price is not None):
         raise AkizukiError("ページから商品の情報が見つかりませんでした(ページの作りが変わった可能性があります)。")

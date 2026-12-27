@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.grouping import CATEGORY_LABELS
+from .theme import set_style
 
 
 class AddPartDialog(QDialog):
@@ -34,7 +35,7 @@ class AddPartDialog(QDialog):
                       "この回路図を次に開いたときも表示されます。\n"
                       "消すときは、その行を右クリックして「削除」を選びます。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666; font-size: 11px;")
+        set_style(hint, "color: @hint; font-size: 11px;")
         lay.addWidget(hint)
 
         self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

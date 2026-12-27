@@ -40,6 +40,22 @@ class ManualPart:
     name: str
     size: str = ""
     category: str = ""
+    count: int = 1  # 部品数(1.8.0。一覧の「部品数」で変えられる)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ManualPart":
+        try:
+            count = max(int(d.get("count", 1)), 1)
+        except (TypeError, ValueError):
+            count = 1
+        return cls(*(str(d.get(k) or "") for k in ("ref", "name", "size", "category")), count)
+
+    def to_dict(self) -> dict:
+        """1個なら "count" は書かない(以前の版と同じ形になる)。"""
+        d = asdict(self)
+        if self.count == 1:
+            del d["count"]
+        return d
 
 
 class ManualPartsStore:
@@ -62,7 +78,7 @@ class ManualPartsStore:
         with open(self.path, encoding="utf-8") as f:
             data = json.load(f)
         for pdf, items in data.get("pdfs", {}).items():
-            self.pdfs[pdf] = [ManualPart(**{k: d.get(k, "") for k in ("ref", "name", "size", "category")})
+            self.pdfs[pdf] = [ManualPart.from_dict(d)
                               for d in items if d.get("ref") and d.get("name")]
         for pdf, refs in data.get("hidden", {}).items():
             self.hidden[pdf] = [str(r) for r in refs if r]
@@ -70,7 +86,7 @@ class ManualPartsStore:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"schema": SCHEMA,
-                "pdfs": {k: [asdict(p) for p in v] for k, v in sorted(self.pdfs.items()) if v},
+                "pdfs": {k: [p.to_dict() for p in v] for k, v in sorted(self.pdfs.items()) if v},
                 "hidden": {k: v for k, v in sorted(self.hidden.items()) if v}}
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -116,8 +132,9 @@ class ManualPartsStore:
 def manual_lines(parts: list[ManualPart]) -> list[BomLine]:
     """手で追加した部品を、一覧の行にする。同じ分類・名前・サイズのものは1行にまとめる。"""
     groups: "OrderedDict[tuple[str, str, str], list[str]]" = OrderedDict()
+    counts = {p.ref: p.count for p in parts if p.count != 1}
     for p in parts:
         groups.setdefault((p.category, p.name, p.size), []).append(p.ref)
     return [BomLine(value=name, footprint="", references=refs, size=size,
-                    category=cat, manual=True)
+                    category=cat, manual=True, counts={r: counts[r] for r in refs if r in counts})
             for (cat, name, size), refs in groups.items()]

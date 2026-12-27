@@ -1,4 +1,4 @@
-"""回路図PDFのプレビュー(ツールバーの「回路図PDFをプレビュー」で開く)。
+"""回路図PDFのプレビュー(ツールバーの「回路図をプレビュー」で開く)。
 
 別のウィンドウで開くので、一覧を見ながら回路図を確かめられる。
 マウスでの操作(ユーザーの要望):
@@ -16,12 +16,14 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, QProcess, QLoggingCategory, QPoint, QRectF, QSize, QTimer
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QKeySequence, QPainter, QPixmap
+from PySide6.QtGui import QBrush, QDesktopServices, QKeySequence, QPainter, QPixmap
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
     QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView, QLabel, QMainWindow,
     QMessageBox, QToolBar,
 )
+
+from .theme import brush, on_change
 
 # KiCad のPDFは、部品記号ごとに「移動先のページがないリンク」(部品の情報を入れたもの)を持つ。
 # Qt はそれを見るたびに「qt.pdf.links: skipping link with invalid page number -1」と
@@ -65,7 +67,7 @@ class _PdfGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.NoAnchor)  # 中心にする場所は _set_scale で合わせる
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)  # 引き伸ばしたときも見やすく
-        self.setBackgroundBrush(QBrush(QColor("#6B7280")))
+        on_change(self, lambda view: view.setBackgroundBrush(brush("pdf_back")))
 
     def wheelEvent(self, e):
         if e.modifiers() & Qt.ControlModifier:
@@ -83,7 +85,7 @@ class PdfPreviewWindow(QMainWindow):
     def __init__(self, path: Path, parent=None):
         super().__init__(parent)
         self.path = Path(path)
-        self.setWindowTitle(f"{self.path.name} - 回路図PDFのプレビュー")
+        self.setWindowTitle(f"{self.path.name} - 回路図のプレビュー")
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.resize(1100, 800)
 

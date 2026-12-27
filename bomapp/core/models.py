@@ -16,6 +16,7 @@ _RC_REF_RE = re.compile(r"^(R|RN|C)\d", re.IGNORECASE)
 # 分類の見出し(grouping.CATEGORIES でも使う)
 CAT_RESISTOR = "抵抗"
 CAT_CAPACITOR = "コンデンサー"
+SIZE_THT = "スルーホール"  # スルーホールの抵抗・コンデンサーのサイズ(ユーザーの要望)
 
 
 PARTNO_SUPPLIER = "akizuki"  # 販売コードを入力する発注先(秋月電子)
@@ -49,7 +50,8 @@ def split_by_order(lines: list["BomLine"], by_name: bool = False) -> list["BomLi
                 value=line.value, footprint=line.footprint, references=refs, size=line.size,
                 mpn=line.mpn, manufacturer=line.manufacturer, description=line.description,
                 order=first.copy(), category=line.category, manual=line.manual,
-                row_orders={r: line.order_for(r) for r in refs}))
+                row_orders={r: line.order_for(r) for r in refs},
+                counts={r: line.counts[r] for r in refs if r in line.counts}))
     return out
 
 
@@ -88,6 +90,12 @@ class Part:
             if v:
                 return v
         return ""
+
+
+def part_no_left_behind(before: str, after: str) -> bool:
+    """発注先を before から after に変えたとき、秋月電子の販売コードが残ってしまうか(残るなら消す。
+    ユーザーの要望)。いったん「未設定」にしてから、ほかのお店にしたときも同じ。"""
+    return before in (PARTNO_SUPPLIER, "") and after not in (PARTNO_SUPPLIER, "")
 
 
 @dataclass
@@ -139,7 +147,7 @@ class OrderInfo:
     def missing_fields(self) -> list[str]:
         """発注に必要なのに、まだ入力されていない項目(画面の名前)。一覧では、1つでもあれば黄色にする。
 
-        必要数・発注先・単価・URL。販売コードは発注先が秋月電子のときだけ(ユーザーの要望)。
+        必要数・発注先・URL。販売コードは発注先が秋月電子のときだけ。単価は入れない(どれもユーザーの要望)。
         """
         out = []
         if self.need is None:
@@ -148,8 +156,6 @@ class OrderInfo:
             out.append("発注先")
         if self.supplier == PARTNO_SUPPLIER and not self.part_no.strip():
             out.append("販売コード")
-        if self.unit_price is None:
-            out.append("単価")
         if not self.url.strip():
             out.append("URL")
         return out
@@ -181,6 +187,8 @@ class BomLine:
     # 行(リファレンス)ごとの発注情報(名前・サイズ・発注先・品番・単価・URL・商品名・メモ)。
     # リファレンスがない場合は order(同じ部品で共通の、以前の版の発注情報)を使う。
     row_orders: dict[str, OrderInfo] = field(default_factory=dict)
+    # 手で追加した部品の部品数(1個でないものだけ。リファレンス → 個数)。回路図の部品は、いつも1つで1個
+    counts: dict[str, int] = field(default_factory=dict)
 
     # ---- 行ごとの発注情報 ----
     def order_for(self, ref: str | None = None) -> OrderInfo:
@@ -224,7 +232,12 @@ class BomLine:
 
     @property
     def quantity(self) -> int:
-        return len(self.references)
+        """部品数。リファレンスの数とは違うことがある(手で追加した部品)。"""
+        return self.count_of(self.references)
+
+    def count_of(self, refs) -> int:
+        """この中のいくつかの部品(refs)の部品数。"""
+        return sum(self.counts.get(r, 1) for r in refs)
 
     @property
     def references_text(self) -> str:
@@ -254,7 +267,7 @@ class BomLine:
         if self.mpn:
             return self.mpn
         size = self.size_for(ref)
-        if self.is_generic and size:
+        if self.is_generic and size and size != SIZE_THT:  # 「スルーホール」では検索しない
             return f"{self.value} {size}"
         return self.value
 

@@ -2,13 +2,16 @@
 
 1つの部品リスト(BomDocument)を開いて編集する。部品リストは、回路図PDFから新しく作るか、
 保存したファイル(.kiitems)を開く。保存は Ctrl+S(上書き保存)/ Ctrl+Shift+S(名前を付けて保存)。
-保存するときに、部品リストのファイルと部品データベースの両方へ書き込む。
+保存するときに、部品リストのファイルと部品ライブラリの両方へ書き込む。
 """
 
 from __future__ import annotations
 
+import html
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -16,16 +19,16 @@ from datetime import datetime
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import Qt, QSize, QUrl, QPointF, Signal, QObject, QTimer
+from PySide6.QtCore import QEventLoop, Qt, QSize, QUrl, QPointF, Signal, QObject, QTimer
 from PySide6.QtGui import (
-    QAction, QDesktopServices, QKeySequence, QShortcut, QUndoCommand, QUndoStack,
-    QIcon, QPixmap, QPainter, QPen, QColor, QPalette, QFont,
+    QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut, QUndoCommand, QUndoStack,
+    QIcon, QPixmap, QPainter, QPen, QPalette, QFont, QTextLayout,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QFileDialog, QMessageBox, QComboBox, QLineEdit, QPushButton, QSplitter, QGroupBox,
+    QFileDialog, QMessageBox, QCheckBox, QComboBox, QLineEdit, QPushButton, QSplitter, QGroupBox,
     QFormLayout, QFrame, QToolBar, QStyle, QButtonGroup, QToolButton, QInputDialog, QMenu,
-    QScrollArea,
+    QProgressDialog, QScrollArea, QSizePolicy,
 )
 
 from .. import APP_NAME, APP_VERSION, GITHUB_REPO
@@ -35,15 +38,16 @@ from ..core.digikey import DigiKeyClient, DigiKeyError, is_digikey_url, product_
 from ..core.sync import SyncSession, is_cloud_path, make_backup, side_dir
 from ..core import file_assoc, team, updater
 from ..core.appdirs import config_dir
-from ..core.partsdb import default_db_path
+from ..core.partsdb import default_db_path, filled_from, has_order
 from ..core.errorlog import log_error
 from ..core.grouping import compact_refs, natural_key, line_category
 from ..core.config import Settings
 from ..core.models import (
-    BomLine, OrderInfo, Part, ORDER_FIELDS, NAME_FIELDS, split_by_order,
+    BomLine, OrderInfo, Part, ORDER_FIELDS, NAME_FIELDS, part_no_left_behind, split_by_order,
 )
 from ..core.pdf_extract import NotKicadPdfError, extract_parts_from_pdf, is_bom_target
 from ..core.pdf_watch import PdfState, check_pdf
+from ..core import kicad_cli, price_check, templates
 from ..core.project import BomDocument, NotProjectFileError, PdfDiff, EXTENSION
 from ..core.suppliers import (
     SUPPLIERS, SEARCH_SUPPLIERS, DEFAULT_SUPPLIER_IDS, search_url, supplier_name, normalize_supplier,
@@ -53,9 +57,12 @@ from ..core.suppliers import (
 from ..core.manual_parts import ManualPart, ManualPartsStore
 from .add_part_dialog import AddPartDialog
 from .apply_same_dialog import ApplySameDialog
-from .partsdb_dialogs import RegisterDialog, PickFromDbDialog
+from . import theme
+from .theme import set_icon, set_style
+from .template_dialogs import PriceDialog, PriceRow, TemplateDialog
+from .partsdb_dialogs import ChooseEntryDialog, RegisterDialog, PickFromDbDialog
 from .file_select import select_file
-from .help_dialog import HelpDialog, KICAD_GUIDE_HTML, KICAD_GUIDE_TITLE
+from .help_dialog import START_HTML, START_TITLE, HelpDialog, KICAD_GUIDE_HTML, KICAD_GUIDE_TITLE
 from ..core.partsdb import DbEntry
 from .bom_tree import BomTree, out_of_stock_label, ZOOM_MAX, ZOOM_MIN
 from .supplier_dialog import SupplierListDialog
@@ -115,6 +122,25 @@ class ManualPartCommand(QUndoCommand):
 
     def undo(self):
         self.win.apply_manual(self.part, not self.added, f"戻しました: {self.text()}")
+
+
+class ManualCountCommand(QUndoCommand):
+    """手で追加した部品の部品数の変更1回分。changes: リファレンス → (前, 後)。"""
+
+    def __init__(self, win: "MainWindow", changes: dict[str, tuple[int, int]], text: str):
+        super().__init__(text)
+        self.win, self.changes = win, changes
+        self._first = True
+
+    def redo(self):
+        if self._first:
+            self._first = False
+            return
+        self.win.apply_manual_counts(self.changes, f"進めました: {self.text()}")
+
+    def undo(self):
+        self.win.apply_manual_counts({r: (a, b) for r, (b, a) in self.changes.items()},
+                                     f"戻しました: {self.text()}")
 
 
 class _FetchRelay(QObject):
@@ -190,12 +216,12 @@ class DocStateCommand(QUndoCommand):
 def arrow_icon(left: bool) -> QIcon:
     """細い線の矢印(← / →)。押せないときは薄い色にする。"""
     icon = QIcon()
-    for mode, color in ((QIcon.Normal, "#3A3F47"), (QIcon.Disabled, "#B8BDC5")):
+    for mode, color in ((QIcon.Normal, "icon_line"), (QIcon.Disabled, "icon_disabled")):
         pm = QPixmap(48, 48)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
-        pen = QPen(QColor(color), 3.6)
+        pen = QPen(theme.qcolor(color), 3.6)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
@@ -240,7 +266,8 @@ def _show_value(v) -> str:
     if isinstance(v, float) and v == int(v):
         return str(int(v))
     if isinstance(v, dict):
-        return str(v.get("name") or v)
+        n = v.get("count", 1)  # 手で追加した部品
+        return str(v.get("name") or v) + (f"({n}個)" if n != 1 else "")
     return str(v)
 
 
@@ -264,26 +291,48 @@ STRIP_BUTTON = 34  # 右のパネルを折りたたんだときの、アイコ�
 STRIP_WIDTH = STRIP_BUTTON + 6  # その列の幅
 STRIP_BUTTON_STYLE = """
 QToolButton { border: 1px solid transparent; border-radius: 4px; background: transparent; }
-QToolButton:hover { background: #DCE8F7; border-color: #9DBDE3; }
-QToolButton:pressed { background: #C4D9F2; }
+QToolButton:hover { background: @hover; border-color: @hover_line; }
+QToolButton:pressed { background: @pressed; }
 QToolButton::menu-indicator { image: none; }
 """
+# 点線の欄も右のパネルも、折りたたむボタンは背景になじませ、マウスを合わせたときだけ少し濃くする(見た目はユーザーの指定)
 FOLD_BUTTON_STYLE = """
-QToolButton { background: #E9EDF2; border: 1px solid #C7CBD1; border-radius: 3px;
-              color: #1F3A5F; font-size: 11pt; font-weight: bold; padding: 0 6px; }
-QToolButton:hover { background: #DCE6F2; }
-QToolButton:pressed { background: #C9D7EA; }
+QToolButton { background: transparent; border: none; border-radius: 6px; padding: 6px 8px; }
+QToolButton:hover { background: @fold_hover; }
+QToolButton:pressed { background: @fold_pressed; }
 """
+
+
+FOLD_ICON = 22  # 矢印の大きさ
+FOLD_SHIFT = 1  # 折りたたんだときの「«」を、下のアイコンの中心から左へずらす幅(ユーザーの指定)
+
+
+def chevron_icon(angle: int, double: bool = False) -> QIcon:
+    """細い山形の矢印。angle は上向き(∧)から時計回りの角度(90 で右、180 で下、270 で左)。
+    double なら二重(» «)。"""
+    scale = 4  # 画面の拡大率が高くてもぼやけないように大きく描く
+    pm = QPixmap(16 * scale, 16 * scale)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(scale, scale)
+    p.setPen(QPen(theme.qcolor("text"), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.translate(8, 8)
+    p.rotate(angle)
+    for y in (-2.25, 2.25) if double else (0,):
+        p.drawPolyline([QPointF(-4, y + 2), QPointF(0, y - 2), QPointF(4, y + 2)])
+    p.end()
+    return QIcon(pm)
 
 
 # 「一覧で表示 / まとめて表示」の切り替えボタン。2つをくっつけ、選んでいるほうを青くする
 VIEW_BUTTON_STYLE = """
-QPushButton { padding: 4px 14px; border: 1px solid #9AA7B8; background: #FFFFFF; color: #1A1A1A; }
+QPushButton { padding: 4px 14px; border: 1px solid @border_strong; background: @view_button; color: @text; }
 QPushButton[pos="left"]  { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
 QPushButton[pos="right"] { border-left: none;
                            border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
-QPushButton:hover:!checked { background: #EEF3FA; }
-QPushButton:checked { background: #2F6FB0; color: #FFFFFF; border-color: #2F6FB0; }
+QPushButton:hover:!checked { background: @view_hover; }
+QPushButton:checked { background: @highlight; color: @on_highlight; border-color: @highlight; }
 """
 
 DROP_GUIDE = ("ここに KiCad の回路図PDF か、保存した部品リスト(.kiitems)をドラッグ&ドロップ\n"
@@ -291,6 +340,112 @@ DROP_GUIDE = ("ここに KiCad の回路図PDF か、保存した部品リスト
 # 回路図PDFが入っている部品リストでの案内(PDFを足して、複数の基板の部品をまとめて管理する)
 ADD_GUIDE = ("ここに回路図PDFをドラッグ&ドロップするか、この欄をクリックすると、"
              "この部品リストに回路図PDFを追加します(複数の基板の部品をまとめて管理できます)")
+
+
+class ClampLabel(QWidget):
+    """長い文を2行までで出すラベル。3行以上なら「…」のボタンが出て、押すと全部出る(ユーザーの要望)。"""
+    LINES = 2
+
+    def __init__(self):
+        super().__init__()
+        self._text = "-"
+        self.expanded = False
+        self.label = QLabel("-")
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setWordWrap(True)
+        self.label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        policy = self.label.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Ignored)  # 空白のない長い文字でパネルを広げない
+        self.label.setSizePolicy(policy)
+        self.btn = QToolButton()
+        self.btn.setFixedWidth(26)
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.clicked.connect(self.toggle)
+        self.btn.hide()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addWidget(self.label, 1)
+        lay.addWidget(self.btn, 0, Qt.AlignBottom)
+
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str):
+        if text != self._text:  # 別の部品を選んだ・書き換えたときは、2行に戻す
+            self._text, self.expanded = text, False
+        self._show()
+
+    def toggle(self):
+        self.expanded = not self.expanded
+        self._show()
+
+    def _split(self, width: int) -> list[str]:
+        """この幅で折り返したときの、1行ごとの文字。"""
+        lay = QTextLayout(self._text, self.label.font())
+        lay.beginLayout()
+        spans = []
+        while (line := lay.createLine()).isValid():
+            line.setLineWidth(max(width, 20))
+            spans.append((line.textStart(), line.textLength()))
+        lay.endLayout()
+        return [self._text[a:a + n] for a, n in spans]
+
+    def _show(self):
+        long = len(self._split(self.width() - 2)) > self.LINES
+        self.btn.setVisible(long)
+        self.btn.setText("▲" if self.expanded else "…")
+        self.btn.setToolTip("2行までにする" if self.expanded else "全部表示する")
+        shown = self._text
+        width = self.width() - (self.btn.width() + self.layout().spacing() if long else 0)
+        if long and not self.expanded:
+            width -= 6
+            lines = self._split(width)
+            last = "".join(lines[self.LINES - 1:])
+            shown = "\n".join([s.rstrip() for s in lines[:self.LINES - 1]]
+                              + [self.label.fontMetrics().elidedText(last, Qt.ElideRight, width)])
+        if shown != self.label.text():
+            self.label.setText(shown)
+        # 高さは自分で決める(QFormLayout に任せると、折り返した最後の行が切れることがある)
+        height = max(self.label.heightForWidth(max(width, 20)), self.label.fontMetrics().lineSpacing())
+        self.setFixedHeight(max(height, self.btn.sizeHint().height()) if long else height)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._show()
+
+
+class UrlLabel(QLabel):
+    """URL を1行で出すラベル。入りきらない分は「…」にし、クリックで開く。"""
+
+    def __init__(self):
+        super().__init__("-")
+        self._url = ""
+        self.setTextFormat(Qt.RichText)
+        self.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # 長いURLでパネルを広げない
+
+    def set_url(self, url: str):
+        self._url = url
+        self.setToolTip(html.escape(url))
+        self._show()
+
+    def _show(self):
+        if self._url:
+            text = self.fontMetrics().elidedText(self._url, Qt.ElideRight, max(self.width() - 4, 40))
+            self.setText(f'<a href="open">{html.escape(text)}</a>')
+        else:
+            self.setText("-")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._show()
+
+
+WINDOW_SIZE = (1280, 760)  # 最初のウィンドウの大きさ
+DETAIL_WIDTH = 340         # 最初の「選択中の部品」の幅
+DROP_HEIGHT = 64           # 上の点線の欄の、いちばん低い高さ
+DROP_HEIGHT_EMPTY = 192    # 部品リストが空のとき(ふだんの3倍)
 
 
 class DropArea(QLabel):
@@ -304,7 +459,7 @@ class DropArea(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self.setText(DROP_GUIDE)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(64)
+        self.setMinimumHeight(DROP_HEIGHT)
         self.setFrameShape(QFrame.StyledPanel)
         self.btn_guide = QPushButton(KICAD_GUIDE_TITLE, self)
         self.btn_guide.setToolTip("KiCad で回路図PDFを作って、KiItems に取り込むまでの手順を表示します")
@@ -312,11 +467,12 @@ class DropArea(QLabel):
         self.setWordWrap(True)  # 幅が狭いときは折り返す(文がボタンの下に隠れないように)
         self.btn_guide.ensurePolished()
         # 右の余白をボタンの分だけ空ける。ボタンは余白の中に置く(レイアウトだと余白の内側に入ってしまう)
-        self.setStyleSheet(
-            "QLabel { border: 2px dashed #9AA7B8; border-radius: 8px;"
-            " color: #4A5568; background: #F7F9FC; font-size: 13px; padding: 8px;"
+        set_style(
+            self,
+            "QLabel { border: 2px dashed @border_strong; border-radius: 8px;"
+            " color: @drop_text; background: @drop; font-size: 13px; padding: 8px;"
             f" padding-right: {self.btn_guide.sizeHint().width() + 24}px; }}"
-            "QLabel:hover { background: #EEF3FA; border-color: #6F8FB8; }")
+            "QLabel:hover { background: @view_hover; border-color: @drop_hover_line; }")
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -364,7 +520,7 @@ class MainWindow(QMainWindow):
             self.settings.suppliers = with_required_suppliers(self.settings.suppliers)
             self.settings.save()
 
-        self.resize(1280, 760)
+        self.resize(*WINDOW_SIZE)
         self.setAcceptDrops(True)
 
         self._load_team_suppliers()
@@ -391,6 +547,13 @@ class MainWindow(QMainWindow):
         self._pdf_relay.done.connect(self._on_pdfs_checked)
         self._pdf_timer = QTimer(self, interval=5000)
         self._pdf_timer.timeout.connect(self._check_pdfs)
+        # KiCad の回路図が保存されたことに気づく(「KiCad から更新」で回路図を選んだPDFだけ)
+        self._sch_states: dict[str, kicad_cli.SchState] = {}  # 回路図PDFの場所 → 元の回路図の状態
+        self._sch_checking = False
+        self._kicad_busy = False
+        self._sch_relay = _PdfWatchRelay(self)
+        self._sch_relay.done.connect(self._on_schs_checked)
+        self._pdf_timer.timeout.connect(self._check_schs)
 
         self._build_actions()
         self._build_ui()
@@ -408,11 +571,12 @@ class MainWindow(QMainWindow):
 
     # ================= 画面づくり =================
     def _build_actions(self):
-        st = self.style()
-        self.act_undo = QAction(arrow_icon(left=True), "戻る", self)
+        self.act_undo = QAction("戻る", self)
+        set_icon(self.act_undo, arrow_icon, left=True)
         self.act_undo.setShortcuts([QKeySequence("Ctrl+Z")])
         self.act_undo.triggered.connect(self.undo_stack.undo)
-        self.act_redo = QAction(arrow_icon(left=False), "進む", self)
+        self.act_redo = QAction("進む", self)
+        set_icon(self.act_redo, arrow_icon, left=False)
         self.act_redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.act_redo.triggered.connect(self.undo_stack.redo)
         self.undo_stack.canUndoChanged.connect(self.act_undo.setEnabled)
@@ -426,7 +590,8 @@ class MainWindow(QMainWindow):
         self.act_undo.setToolTip("戻る (Ctrl+Z)")
         self.act_redo.setToolTip("進む (Ctrl+Y)")
 
-        self.act_hidden = QAction(action_icon("hide", menu=True), "非表示にした部品…", self)
+        self.act_hidden = QAction("非表示にした部品…", self)
+        set_icon(self.act_hidden, action_icon, "hide", menu=True)
         self.act_hidden.triggered.connect(self.show_hidden_parts)
 
         self.act_suppliers = QAction("発注先の一覧を編集…", self)
@@ -437,22 +602,32 @@ class MainWindow(QMainWindow):
         self.act_new.setToolTip("回路図PDFを使わず、空の部品リストから始める (Ctrl+N)")
         self.act_new.triggered.connect(self.new_document)
 
-        self.act_open = QAction(st.standardIcon(QStyle.SP_DialogOpenButton), "開く…", self)
+        # 部品リストのテンプレート(1.8.0、ユーザーの要望)
+        self.act_from_template = QAction("テンプレートから部品リストを作成…", self)
+        self.act_from_template.setToolTip("登録したテンプレートから、新しい部品リストを作ります")
+        self.act_from_template.triggered.connect(self.new_from_template)
+        self.act_to_template = QAction("テンプレートとして登録…", self)
+        self.act_to_template.setToolTip("この部品リストを、部品数・在庫・必要数を除いて、テンプレートとして登録します")
+        self.act_to_template.triggered.connect(self.register_template)
+
+        self.act_open = QAction("開く…", self)
+        set_icon(self.act_open, theme.standard_icon, QStyle.SP_DialogOpenButton)
         self.act_open.setShortcut(QKeySequence.Open)
         self.act_open.setToolTip("回路図PDF、または保存した部品リスト(.kiitems)を開く (Ctrl+O)")
         self.act_open.triggered.connect(self.open_dialog)
 
-        self.act_merge = QAction(action_icon("merge", padded=False), "複数の部品リストを統合…", self)
-        self.act_merge.setIconText("部品リストを統合")  # ツールバーだけ短い名前にする(ユーザーの要望)
+        self.act_merge = QAction("複数の部品リストを統合…", self)
+        set_icon(self.act_merge, action_icon, "merge", padded=False)
         self.act_merge.setToolTip("保存した部品リスト(.kiitems)をいくつか選び、合わせた新しい部品リストを作ります")
         self.act_merge.triggered.connect(self.merge_lists)
 
-        self.act_save = QAction(st.standardIcon(QStyle.SP_DialogSaveButton), "保存", self)
+        self.act_save = QAction("保存", self)
+        set_icon(self.act_save, theme.standard_icon, QStyle.SP_DialogSaveButton)
         self.act_save.setShortcut(QKeySequence.Save)
         self.act_save.setToolTip("部品リストを保存 (Ctrl+S)")
 
-        self.act_preview = QAction(st.standardIcon(QStyle.SP_FileDialogContentsView),
-                                   "回路図PDFをプレビュー", self)
+        self.act_preview = QAction("回路図をプレビュー", self)
+        set_icon(self.act_preview, theme.standard_icon, QStyle.SP_FileDialogContentsView)
         self.act_preview.triggered.connect(lambda: self.preview_pdf())
         self.act_preview.setEnabled(False)
         self.act_save.triggered.connect(self.save)
@@ -461,20 +636,30 @@ class MainWindow(QMainWindow):
         self.act_save_as.triggered.connect(self.save_as)
 
         # 出し直した回路図PDFを選んで取り込む(以前の「再読み込み」はなくし、こちらに一本化した)
-        self.act_update_pdf = QAction(st.standardIcon(QStyle.SP_BrowserReload),
-                                      "回路図のPDFを更新…", self)
+        self.act_update_pdf = QAction("回路図のPDFを更新…", self)
+        set_icon(self.act_update_pdf, theme.standard_icon, QStyle.SP_BrowserReload)
         self.act_update_pdf.setToolTip("出し直した回路図PDFを選んで、増えた部品・消えた部品・"
                                        "変わった部品を取り込みます")
         self.act_update_pdf.setIconText("回路図のPDFを更新")  # ツールバーでは「…」を付けない
         self.act_update_pdf.triggered.connect(lambda: self.update_from_pdf_dialog())
+
+        # KiCad の回路図からPDFを作り直して取り込む(1.8.0、ユーザーの要望)
+        self.act_kicad = QAction("KiCad から更新", self)
+        set_icon(self.act_kicad, action_icon, "refresh", padded=False)
+        self.act_kicad.setToolTip("KiCad で保存した回路図からPDFを作り直し、変わった部品を取り込みます\n"
+                                  "(初めてのときは、元の回路図を選びます)")
+        self.act_kicad.triggered.connect(lambda: self.update_from_kicad())
+        self.act_kicad_pick = QAction("KiCad の回路図を選び直す…", self)
+        self.act_kicad_pick.setToolTip("「KiCad から更新」で使う回路図(.kicad_sch)を選び直します")
+        self.act_kicad_pick.triggered.connect(lambda: self.update_from_kicad(repick=True))
 
         self.act_add_pdf = QAction("回路図PDFを追加…", self)
         self.act_add_pdf.setToolTip("この部品リストに、別の基板の回路図PDFを追加します")
         self.act_add_pdf.triggered.connect(lambda: self.add_pdf_dialog())
         # ツールバーの「回路図のPDFを更新」の代わりに置く(ユーザーの要望)。
         # 別ウィンドウで、入っている回路図PDFの名前の変更・更新・削除ができる
-        self.act_sources = QAction(st.standardIcon(QStyle.SP_FileDialogDetailedView),
-                                   "PDFを編集…", self)
+        self.act_sources = QAction("PDFを編集…", self)
+        set_icon(self.act_sources, theme.standard_icon, QStyle.SP_FileDialogDetailedView)
         self.act_sources.setIconText("PDFを編集")  # ツールバーでは「…」を付けない
         self.act_sources.setToolTip("部品リストに入れた回路図PDFの一覧を別のウィンドウで表示します"
                                     "(名前の変更・更新・削除ができます)")
@@ -492,22 +677,25 @@ class MainWindow(QMainWindow):
         self.act_backups.triggered.connect(self.open_backup_folder)
 
         self.act_share = QAction("共有の設定…", self)
-        self.act_share.setToolTip("共有モードで使う名前と、部品データベース・発注先の一覧を置くチームの共有フォルダ")
+        self.act_share.setToolTip("共有モードで使う名前と、部品ライブラリ・発注先の一覧を置くチームの共有フォルダ")
         self.act_share.triggered.connect(self.edit_share_settings)
 
         self.act_digikey = QAction("DigiKey API の設定…", self)
         self.act_digikey.setToolTip("DigiKey の商品ページのURLから商品名・品番・単価を読み込むための設定")
         self.act_digikey.triggered.connect(self.edit_digikey_settings)
 
-        self.act_db_edit = QAction(action_icon("db", padded=False), "部品データベースを開く…", self)
-        self.act_db_edit.setIconText("部品データベース")  # ツールバーでの名前(ユーザーの要望)
-        self.act_db_edit.setToolTip("部品データベースに登録した部品を確かめたり、内容を直したり、削除したりします")
+        self.act_db_edit = QAction("部品ライブラリを開く…", self)
+        set_icon(self.act_db_edit, action_icon, "db", padded=False)
+        self.act_db_edit.setIconText("部品ライブラリ")  # ツールバーでの名前(ユーザーの要望)
+        self.act_db_edit.setToolTip("部品ライブラリに登録した部品を確かめたり、内容を直したり、削除したりします")
         self.act_db_edit.triggered.connect(self.edit_db)
-        self.act_db_path = QAction("部品データベースの場所を設定…", self)
-        self.act_db_path.setToolTip("Google ドライブの部品データベースに参加する・このパソコンだけで使う など")
-        self.act_db_path.triggered.connect(lambda: self.setup_db())
-        self.act_db_open = QAction("部品データベースのフォルダを開く", self)
-        self.act_db_open.triggered.connect(self._open_db_folder)
+        # 名前・場所・アイコンはユーザーの指定
+        self.act_db_fill = QAction("部品リストを部品ライブラリから一括で反映する", self)
+        set_icon(self.act_db_fill, action_icon, "db_fill", padded=False)
+        self.act_db_fill.setIconText("部品を一括で反映")
+        self.act_db_fill.setToolTip("部品ライブラリに登録した部品と、値とフットプリントが同じ部品に、\n"
+                                    "登録した発注先・URL などをまとめて入れます")
+        self.act_db_fill.triggered.connect(self.fill_all_from_db)
 
         self.act_assoc = QAction(f"部品リスト({EXTENSION})を KiItems で開くようにする…", self)
         self.act_assoc.triggered.connect(self.setup_file_assoc)
@@ -517,6 +705,22 @@ class MainWindow(QMainWindow):
         self.act_holes.setChecked(self.settings.exclude_mounting_holes)
         self.act_holes.toggled.connect(self._toggle_holes)
 
+        # すべての表示の設定を最初の状態に戻す(1.8.0、ユーザーの要望)
+        self.act_reset_view = QAction("表示を初期化…", self)
+        self.act_reset_view.setToolTip("列の幅・表の大きさ・欄の折りたたみなどを、最初の状態に戻します")
+        self.act_reset_view.triggered.connect(self.reset_view)
+        # 配色(1.8.0、ユーザーの要望)。「表示を初期化」と同じ所にまとめる
+        self.theme_group = QActionGroup(self)
+        self.act_themes = {}
+        for mode, label in theme.MODES.items():
+            a = self.act_themes[mode] = QAction(label, self, checkable=True)
+            self.theme_group.addAction(a)
+            a.setChecked(mode == (self.settings.theme if self.settings.theme in theme.MODES else theme.SYSTEM))
+            a.triggered.connect(lambda _=False, mode=mode: self.set_theme(mode))
+
+        self.act_start = QAction(START_TITLE, self)  # いちばん上(ユーザーの要望)
+        set_icon(self.act_start, action_icon, "beginner", padded=False)
+        self.act_start.triggered.connect(self.show_start_guide)
         self.act_help = QAction("使い方", self)
         self.act_help.setShortcut(QKeySequence.HelpContents)  # F1
         self.act_help.triggered.connect(self.show_help)
@@ -529,10 +733,12 @@ class MainWindow(QMainWindow):
         m = self.menuBar()
         fm = m.addMenu("ファイル(&F)")
         fm.addAction(self.act_new)
+        fm.addAction(self.act_from_template)
         fm.addAction(self.act_open)
         fm.addSeparator()
         fm.addAction(self.act_save)
         fm.addAction(self.act_save_as)
+        fm.addAction(self.act_to_template)
         fm.addAction(self.act_backups)
         fm.addSeparator()
         fm.addAction(self.act_xlsx)
@@ -543,27 +749,33 @@ class MainWindow(QMainWindow):
         # 部品リストの統合と回路図PDFの操作は「ファイル」から「ツール」に移した(ユーザーの要望)
         tm = m.addMenu("ツール(&T)")
         tm.addAction(self.act_merge)
+        tm.addAction(self.act_db_edit)  # 「設定」から移した。場所の設定とフォルダは、その画面のボタン(ユーザーの要望)
+        tm.addAction(self.act_db_fill)
         tm.addSeparator()
         tm.addAction(self.act_add_pdf)
+        tm.addAction(self.act_kicad)
+        tm.addAction(self.act_kicad_pick)
         tm.addAction(self.act_update_pdf)
         tm.addAction(self.act_sources)
-        # 「表示」メニューはなくし、「非表示にした部品」は「設定」に移した(ユーザーの要望)
+        tm.addSeparator()
+        tm.addAction(self.act_hidden)  # 「設定」から移した(ユーザーの要望)
         sm = m.addMenu("設定(&S)")
         sm.addAction(self.act_suppliers)
         sm.addAction(self.act_share)
         sm.addAction(self.act_digikey)
         sm.addSeparator()
-        sm.addAction(self.act_hidden)
         sm.addAction(self.act_holes)
         sm.addSeparator()
-        sm.addAction(self.act_db_edit)
-        sm.addAction(self.act_db_path)
-        sm.addAction(self.act_db_open)
-        sm.addSeparator()
         sm.addAction(self.act_assoc)
+        vm = sm.addMenu("表示の設定")
+        vm.addSection("配色")
+        vm.addActions(self.theme_group.actions())
+        vm.addSeparator()
+        vm.addAction(self.act_reset_view)
         sm.addSeparator()
         sm.addAction(self.act_update)  # いちばん下(「ヘルプ」から移した。ユーザーの要望)
         hm = m.addMenu("ヘルプ(&H)")
+        hm.addAction(self.act_start)
         hm.addAction(self.act_help)
         hm.addSeparator()
         hm.addAction(self.act_about)
@@ -587,8 +799,20 @@ class MainWindow(QMainWindow):
         # メニューがあることを示す右下の小さな矢印は出さない(ユーザーの要望)
         self.btn_preview.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
         tb.addAction(self.act_sources)  # 以前の「回路図のPDFを更新」の場所(更新はこの一覧から)
-        tb.addAction(self.act_merge)  # PDFの一覧の右隣(ユーザーの要望)
-        tb.addAction(self.act_db_edit)  # 部品リストを統合の右隣(ユーザーの要望)
+        tb.addAction(self.act_kicad)
+        tb.addAction(self.act_db_edit)  # 統合は「ツール」メニューだけにした(ユーザーの要望)
+        tb.addAction(self.act_db_fill)  # 部品ライブラリの右隣(ユーザーの要望)
+        # 右端: 下の点線の欄を折りたたむボタン(場所はユーザーの指定)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        self.btn_drop_fold = QToolButton()
+        set_style(self.btn_drop_fold, FOLD_BUTTON_STYLE)
+        self.btn_drop_fold.setCursor(Qt.PointingHandCursor)
+        self.btn_drop_fold.clicked.connect(
+            lambda: self.set_drop_collapsed(not self.settings.drop_collapsed))
+        tb.addWidget(self.btn_drop_fold)
+        self.btn_drop_fold.setIconSize(QSize(FOLD_ICON, FOLD_ICON))  # 足したあとで(ツールバーの大きさに変えられるため)
         # Excel・CSV・JSONへの書き出しはツールバーに置かない(「ファイル」メニューから使う)
         self.addToolBar(tb)
 
@@ -601,12 +825,13 @@ class MainWindow(QMainWindow):
         self.drop.clicked.connect(self._on_drop_clicked)
         self.drop.btn_guide.clicked.connect(self.show_kicad_guide)
         root.addWidget(self.drop)
+        self.set_drop_collapsed(self.settings.drop_collapsed, save=False)
 
         # 回路図PDFが書き換えられた・見つからないときだけ出す帯(入力は止めない)
         self.pdf_bar = QFrame()
         self.pdf_bar.setObjectName("pdfBar")
-        self.pdf_bar.setStyleSheet("#pdfBar { background: #FFF4CE; border: 1px solid #E0C060; }"
-                                   "#pdfBar QLabel { color: #202020; }")
+        set_style(self.pdf_bar, "#pdfBar { background: @bar; border: 1px solid @bar_line; }"
+                                   "#pdfBar QLabel { color: @bar_text; }")
         pdf_lay = QHBoxLayout(self.pdf_bar)
         pdf_lay.setContentsMargins(10, 5, 6, 5)
         self.lbl_pdf_bar = QLabel()
@@ -623,6 +848,7 @@ class MainWindow(QMainWindow):
         pdf_lay.addWidget(self.btn_pdf_later)
         self.pdf_bar.hide()
         self._pdf_bar_index: int | None = None
+        self._pdf_bar_sch = False  # いまの帯は、KiCad の回路図のお知らせか
         root.addWidget(self.pdf_bar)
 
         # 絞り込みバー。左端に表示の切り替え(一覧で表示 / まとめて表示)
@@ -637,7 +863,7 @@ class MainWindow(QMainWindow):
         self.view_buttons.setExclusive(True)
         for b in (self.btn_list_view, self.btn_group_view):
             b.setCheckable(True)
-            b.setStyleSheet(VIEW_BUTTON_STYLE)
+            set_style(b, VIEW_BUTTON_STYLE)
             self.view_buttons.addButton(b)
         # 左が「まとめて表示」、右が「一覧で表示」(ユーザーの要望)
         self.btn_group_view.setProperty("pos", "left")
@@ -685,7 +911,7 @@ class MainWindow(QMainWindow):
         for b, icon, text, key, step in (
                 (self.btn_zoom_in, "zoom_in", "表を拡大", "Ctrl+マウスホイールの上", 1),
                 (self.btn_zoom_out, "zoom_out", "表を縮小", "Ctrl+マウスホイールの下", -1)):
-            b.setIcon(action_icon(icon, padded=False))
+            set_icon(b, action_icon, icon, padded=False)
             b.setIconSize(QSize(22, 22))
             b.setAutoRaise(True)
             b.setToolTip(f"{text}します({key})。Ctrl+0 で 100% に戻ります")
@@ -710,19 +936,23 @@ class MainWindow(QMainWindow):
         self._width_timer.setSingleShot(True)
         self._width_timer.setInterval(500)
         self._width_timer.timeout.connect(self.settings.save)
+        tree.renameBoardRequested.connect(self.rename_source)
         tree.columnWidthsChanged.connect(self._width_timer.start)
         tree.zoomChanged.connect(self._on_zoom_changed)
         zoom = self.settings.table_zoom
         tree.set_zoom(zoom if isinstance(zoom, int) else 100, show=False)
         tree.rowsEdited.connect(self._on_rows_edited)
+        tree.countEdited.connect(self._on_count_edited)
         tree.applySameRequested.connect(self.apply_to_same_parts)
-        tree.editRejected.connect(lambda msg: QMessageBox.warning(self, "入力エラー", msg))
+        # ポップアップは、入力の確定が終わってから出す(QueuedConnection)。確定の途中で出すと、開いているあいだに
+        # 一覧の作り直しが動いて、入力中のマスが消え、アプリが落ちる(実際に落ちた)
+        tree.editRejected.connect(self._show_edit_error, Qt.QueuedConnection)
         tree.currentItemChanged.connect(lambda *_: self._update_detail())
         tree.supplierSettingsRequested.connect(self.edit_supplier_list)
         tree.addPartRequested.connect(self.add_part)
         tree.deletePartRequested.connect(self.delete_part)
         tree.hidePartRequested.connect(self.hide_part_with_confirm)
-        # 右クリックの「この部品をデータベースに登録する」「データベースから部品を登録する」は、右のボタンと同じ処理
+        # 右クリックの「この部品をライブラリに登録する」「ライブラリから部品情報を入力」は、右のボタンと同じ処理
         tree.registerToDbRequested.connect(self.register_to_db)
         tree.fillFromDbRequested.connect(self.fill_from_db)
         tree.outOfStockRequested.connect(self.toggle_out_of_stock)
@@ -738,7 +968,9 @@ class MainWindow(QMainWindow):
         # 右のパネルは、右上の角の「»」で折りたためる(ユーザーの要望)。折りたたむとアイコンだけの
         # 細い列(detail_strip)になって一覧が広くなり、同じ場所の「«」で開く
         self.btn_fold = QToolButton()
-        self.btn_fold.setStyleSheet(FOLD_BUTTON_STYLE)
+        set_style(self.btn_fold, FOLD_BUTTON_STYLE)
+        self.btn_fold.setIconSize(QSize(FOLD_ICON, FOLD_ICON))
+        self.btn_fold.setFixedWidth(STRIP_BUTTON)  # 折りたたんだときの位置を、下のアイコンを基準に決めるため
         self.btn_fold.setCursor(Qt.PointingHandCursor)
         self.btn_fold.clicked.connect(
             lambda: self.set_detail_collapsed(not self._detail_collapsed))
@@ -746,7 +978,7 @@ class MainWindow(QMainWindow):
         bold = QFont(self.lbl_detail_title.font())
         bold.setBold(True)
         self.lbl_detail_title.setFont(bold)
-        head = QHBoxLayout()
+        self.detail_head = head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(6)
         head.addWidget(self.lbl_detail_title)
@@ -777,10 +1009,10 @@ class MainWindow(QMainWindow):
         split.addWidget(self.detail_wrap)
         split.setStretchFactor(0, 1)
         split.setCollapsible(1, False)  # 隠すのはボタンで(ドラッグで消えてしまわないように)
-        split.setSizes([960, 340])
+        split.setSizes([960, DETAIL_WIDTH])
         root.addWidget(split, 1)
         self._detail_collapsed = False
-        self._detail_width = 340
+        self._detail_width = DETAIL_WIDTH
         self._sync_strip()
         self.set_detail_collapsed(bool(self.settings.detail_collapsed), save=False)
 
@@ -789,6 +1021,19 @@ class MainWindow(QMainWindow):
         self.lbl_share = QLabel()  # 共有モード・自動保存の状態
         self.statusBar().addPermanentWidget(self.lbl_share)
         self.statusBar().addPermanentWidget(self.lbl_summary)
+
+    def set_drop_collapsed(self, collapsed: bool, save: bool = True):
+        """上の点線の欄を折りたたむ / 開く(次に起動したときも同じ。ユーザーの要望)。
+        折りたたんでいても、ウィンドウのどこにでもPDFをドロップできる。"""
+        self.drop.setVisible(not collapsed)
+        set_icon(self.btn_drop_fold, chevron_icon, 180 if collapsed else 0)
+        self.btn_drop_fold.setToolTip(
+            "PDFをドラッグ&ドロップする欄を開く" if collapsed
+            else "PDFをドラッグ&ドロップする欄を折りたたむ\n"
+                 "(折りたたんでも、ウィンドウにドロップすれば取り込めます)")
+        if save and self.settings.drop_collapsed != collapsed:
+            self.settings.drop_collapsed = collapsed
+            self.settings.save()
 
     def set_detail_collapsed(self, collapsed: bool, save: bool = True):
         """右の「選択中の部品」パネルを折りたたむ / 開く(次に起動したときも同じ)。
@@ -801,13 +1046,14 @@ class MainWindow(QMainWindow):
         self.detail_scroll.setVisible(not collapsed)
         if not collapsed:
             self.detail_strip.hide()
-        self.btn_fold.setText("«" if collapsed else "»")
+        set_icon(self.btn_fold, chevron_icon, 270 if collapsed else 90, double=True)
         self.btn_fold.setToolTip("「選択中の部品」のパネルを開く" if collapsed
                                  else "「選択中の部品」のパネルを折りたたんで、アイコンだけにする")
         if collapsed:
             self._fit_strip_width()  # 細くしてから出す
             self.detail_strip.show()
         else:
+            self.detail_head.setContentsMargins(0, 0, 0, 0)
             self.detail_wrap.setMinimumWidth(0)
             self.detail_wrap.setMaximumWidth(QWIDGETSIZE_MAX)
             total = sum(sizes)
@@ -830,17 +1076,17 @@ class MainWindow(QMainWindow):
 
         def tool(icon: str) -> QToolButton:
             b = QToolButton()
-            b.setIcon(action_icon(icon, padded=False))
+            set_icon(b, action_icon, icon, padded=False)
             b.setIconSize(QSize(24, 24))
             b.setFixedSize(STRIP_BUTTON, STRIP_BUTTON)
-            b.setStyleSheet(STRIP_BUTTON_STYLE)
+            set_style(b, STRIP_BUTTON_STYLE)
             lay.addWidget(b, 0, Qt.AlignHCenter)
             return b
 
         def separator():
             line = QFrame()
             line.setFixedSize(STRIP_BUTTON - 6, 1)
-            line.setStyleSheet("background: #C7CBD1;")
+            set_style(line, "background: @border;")
             lay.addSpacing(3)
             lay.addWidget(line, 0, Qt.AlignHCenter)
             lay.addSpacing(3)
@@ -880,9 +1126,12 @@ class MainWindow(QMainWindow):
         if not self._detail_collapsed:
             return
         bar = self.detail_strip.verticalScrollBar()
-        width = max(STRIP_WIDTH, self.btn_fold.sizeHint().width())
+        width = STRIP_WIDTH
         if bar.maximum() > 0:
             width += bar.sizeHint().width()
+        # 「«」は、下のアイコンの中心より少し左(ユーザーの要望)。スクロールバーの分は右に空ける
+        self.detail_head.setContentsMargins(
+            0, 0, width - (STRIP_WIDTH + STRIP_BUTTON) // 2 + FOLD_SHIFT, 0)
         self.detail_wrap.setFixedWidth(width)
         total = sum(self.split.sizes())
         self.split.setSizes([max(total - width, 0), width])  # 空いた幅は一覧に
@@ -911,8 +1160,8 @@ class MainWindow(QMainWindow):
         self.lbl_val = QLabel("-")
         self.lbl_fp = QLabel("-")
         self.lbl_mpn = QLabel("-")
-        self.lbl_desc = QLabel("-")
-        for lb in (self.lbl_refs, self.lbl_val, self.lbl_fp, self.lbl_mpn, self.lbl_desc):
+        self.lbl_desc = ClampLabel()
+        for lb in (self.lbl_refs, self.lbl_val, self.lbl_fp, self.lbl_mpn):
             lb.setWordWrap(True)
             lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("リファレンス:", self.lbl_refs)
@@ -920,6 +1169,13 @@ class MainWindow(QMainWindow):
         form.addRow("フットプリント:", self.lbl_fp)
         form.addRow("メーカー型番:", self.lbl_mpn)
         form.addRow("説明:", self.lbl_desc)
+        # 表で入力した商品名・URL・メモ(見るだけ。入力は表で。ユーザーの要望)
+        self.lbl_product, self.lbl_note = ClampLabel(), ClampLabel()
+        self.lbl_url = UrlLabel()
+        self.lbl_url.linkActivated.connect(lambda _: self._open_url())
+        form.addRow("商品名:", self.lbl_product)
+        form.addRow("URL:", self.lbl_url)
+        form.addRow("メモ:", self.lbl_note)
         lay.addLayout(form)
 
         lay.addWidget(QLabel("通販サイトで検索:"))
@@ -952,13 +1208,13 @@ class MainWindow(QMainWindow):
         lay.addSpacing(GROUP_GAP)
         lay.addWidget(self.btn_same)
 
-        # 部品データベースへの登録と呼び出しは、このボタンで手で行う(ユーザーの要望)
-        self.btn_register = QPushButton("この部品をデータベースに登録する")
-        self.btn_register.setToolTip("選んだ部品の情報(リファレンス以外)を、部品データベースに登録します。"
+        # 部品ライブラリへの登録と呼び出しは、このボタンで手で行う(ユーザーの要望)
+        self.btn_register = QPushButton("この部品をライブラリに登録する")
+        self.btn_register.setToolTip("選んだ部品の情報(リファレンス以外)を、部品ライブラリに登録します。"
                                      "\n押すと、登録する内容を確かめる画面が出ます")
         self.btn_register.clicked.connect(self.register_to_db)
-        self.btn_pick = QPushButton("データベースから部品を登録する")
-        self.btn_pick.setToolTip("部品データベースに登録した部品を選んで、その情報を選んだ部品に入れます。"
+        self.btn_pick = QPushButton("ライブラリから部品情報を入力")
+        self.btn_pick.setToolTip("部品ライブラリに登録した部品を選んで、その情報を選んだ部品に入れます。"
                                  "\n押すと、登録した部品の一覧と内容が出ます")
         self.btn_pick.clicked.connect(self.fill_from_db)
         lay.addSpacing(GROUP_GAP)
@@ -977,7 +1233,7 @@ class MainWindow(QMainWindow):
         self.btn_delete = QPushButton("部品の削除")
         self.btn_delete.clicked.connect(self._delete_selected_part)
         self.btn_hide = QPushButton("この部品を非表示にする")
-        self.btn_hide.setToolTip("非表示にした部品は「設定 → 非表示にした部品」で確認・元に戻せます")
+        self.btn_hide.setToolTip("非表示にした部品は「ツール → 非表示にした部品」で確認・元に戻せます")
         self.btn_hide.clicked.connect(self._hide_selected_part)
         lay.addWidget(self.btn_delete)
         lay.addWidget(self.btn_hide)
@@ -988,7 +1244,7 @@ class MainWindow(QMainWindow):
                         (self.btn_same, "same_kind"), (self.btn_register, "db_register"),
                         (self.btn_pick, "db_pick"), (self.btn_stock, "no_stock"),
                         (self.btn_delete, "delete"), (self.btn_hide, "hide")]:
-            b.setIcon(action_icon(name))
+            set_icon(b, action_icon, name)
             b.setIconSize(BUTTON_ICON_SIZE)
 
         # 使い方の説明は、ここに置くと見切れるので「ヘルプ → 使い方」(F1)に移した
@@ -1020,8 +1276,10 @@ class MainWindow(QMainWindow):
         has = self.doc is not None
         for a in (self.act_save, self.act_save_as, self.act_update_pdf,
                   self.act_xlsx, self.act_csv, self.act_json, self.act_hidden, self.act_add_pdf,
-                  self.act_sources):
+                  self.act_sources, self.act_db_fill, self.act_to_template):
             a.setEnabled(has)
+        for a in (self.act_kicad, self.act_kicad_pick):
+            a.setEnabled(has and bool(self.doc.sources))
         # 「PDFの一覧」のウィンドウが開いていれば、いまの部品リストに合わせて出し直す
         # (戻る・進む・別の部品リストを開いた、など)
         win = getattr(self, "_sources_win", None)
@@ -1073,8 +1331,57 @@ class MainWindow(QMainWindow):
                     changed.append((i, diff))
         return changed + missing
 
+    # ---- KiCad の回路図の保存に気づく ----
+    def _check_schs(self):
+        """「KiCad から更新」で選んだ回路図が保存されていないかを、別のスレッドで調べる。"""
+        links = {s.pdf: sch for s in (self.doc.sources if self.doc is not None else [])
+                 if (sch := self.settings.sch_paths.get(s.pdf))}
+        if self._sch_checking or self._kicad_busy or not links:
+            return
+        cli = kicad_cli.find_cli()
+        if cli is None:
+            return
+        self._sch_checking = True
+        relay, prev = self._sch_relay, dict(self._sch_states)
+
+        def work():
+            states = {}
+            for pdf, sch in links.items():
+                try:
+                    states[pdf] = kicad_cli.check_sch(cli, sch, pdf, prev.get(pdf))
+                except Exception:  # 1枚が調べられなくても、ほかは調べる(次の回にもう一度)
+                    pass
+            try:
+                relay.done.emit(states)
+            except RuntimeError:  # 調べているあいだにウィンドウが閉じた
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_schs_checked(self, states: dict):
+        self._sch_checking = False
+        self._sch_states = states
+        self._update_pdf_bar()
+
+    def _sch_notices(self) -> list[tuple[int, PdfDiff]]:
+        """知らせる回路図: PDFより新しく、部品が変わったもの。配線だけの変更では知らせない。"""
+        holes, out = self.settings.exclude_mounting_holes, []
+        for i, s in enumerate(self.doc.sources if self.doc is not None else []):
+            st = self._sch_states.get(s.pdf)
+            if (st is None or not st.newer or st.parts is None or st.sch != self.settings.sch_paths.get(s.pdf)
+                    or (st.sch, st.stamp) in self._pdf_dismissed):
+                continue
+            diff = self.doc.diff_parts(st.parts, i, lambda p: is_bom_target(p, holes))
+            if not diff.is_empty:
+                out.append((i, diff))
+        return out
+
     def _update_pdf_bar(self):
-        notices = self._pdf_notices()
+        # 回路図のほうが新しければ、そちらを知らせる(PDFの更新では、いまの回路図にならないため)
+        sch = self._sch_notices()
+        by_sch = {i for i, _ in sch}
+        notices = sch + [n for n in self._pdf_notices() if n[0] not in by_sch]
+        self._pdf_bar_sch = bool(sch)
         self.pdf_bar.setVisible(bool(notices))
         self._pdf_bar_index = notices[0][0] if notices else None
         if not notices:
@@ -1087,9 +1394,10 @@ class MainWindow(QMainWindow):
                     + "部品リストはこのまま使えます。場所が変わったときは、選び直してください。")
             self.btn_pdf_update.setText("選び直す…")
         else:
+            head = "KiCad の回路図が保存されました" if self._pdf_bar_sch else "回路図PDFが新しくなっています"
             counts = "、".join(f"{label} {len(refs)} 個" for label, refs in (
                 ("増えた部品", diff.added), ("消えた部品", diff.removed), ("変わった部品", diff.changed)) if refs)
-            text = (f"回路図PDFが新しくなっています: {name}" + NL
+            text = (f"{head}: {name}" + NL
                     + f"{counts}。まだ部品リストには反映していません。")
             self.btn_pdf_update.setText("更新する")
         if len(notices) > 1:
@@ -1100,6 +1408,9 @@ class MainWindow(QMainWindow):
     def _pdf_bar_update(self):
         i = self._pdf_bar_index
         if i is None or self.doc is None or i >= len(self.doc.sources):
+            return
+        if self._pdf_bar_sch:
+            self.update_from_kicad(i)
             return
         pdf = self.doc.sources[i].pdf
         st = self._pdf_states.get(pdf)
@@ -1112,8 +1423,17 @@ class MainWindow(QMainWindow):
     def _pdf_bar_later(self):
         i = self._pdf_bar_index
         if i is not None and self.doc is not None and i < len(self.doc.sources):
-            self._dismiss_pdf(self.doc.sources[i].pdf)
+            pdf = self.doc.sources[i].pdf
+            if self._pdf_bar_sch:
+                self._dismiss_sch(pdf)
+            else:
+                self._dismiss_pdf(pdf)
         self._update_pdf_bar()
+
+    def _dismiss_sch(self, pdf: str):
+        st = self._sch_states.get(pdf)
+        if st is not None:
+            self._pdf_dismissed.add((st.sch, st.stamp))
 
     def _dismiss_pdf(self, pdf: str):
         st = self._pdf_states.get(pdf)
@@ -1126,7 +1446,9 @@ class MainWindow(QMainWindow):
         (ドロップかクリックで、いまの部品リストに追加する。ユーザーの要望)。"""
         doc = self.doc
         has_pdf = doc is not None and bool(doc.sources)
-        self.drop.setVisible(True)
+        # 新しい(空の)部品リストのあいだは、欄を高くして目立たせる。部品かPDFが入ったら戻す(ユーザーの要望)
+        empty = doc is None or not (doc.sources or doc.parts or doc.manual)
+        self.drop.setMinimumHeight(DROP_HEIGHT_EMPTY if empty else DROP_HEIGHT)
         if has_pdf:
             names = "、".join(f"{s.name}({Path(s.pdf).name})" if s.pdf else s.name
                              for s in doc.sources)
@@ -1149,7 +1471,7 @@ class MainWindow(QMainWindow):
             else "回路図PDFを取り込むと使えます")
 
     def _fill_preview_menu(self):
-        """「回路図PDFをプレビュー」の候補: 基板ごとの回路図PDF。"""
+        """「回路図をプレビュー」の候補: 基板ごとの回路図PDF。"""
         menu = self.preview_menu
         menu.clear()
         for i, s in enumerate(self.doc.sources if self.doc is not None else []):
@@ -1168,12 +1490,12 @@ class MainWindow(QMainWindow):
             self.open_dialog(self.settings.last_pdf_dir or self.settings.last_dir)
 
     def preview_pdf(self, index: int | None = None):
-        """ツールバーの「回路図PDFをプレビュー」。回路図PDFが2枚以上なら、どれかを選ぶ。"""
+        """ツールバーの「回路図をプレビュー」。回路図PDFが2枚以上なら、どれかを選ぶ。"""
         doc = self.doc
         if doc is None or not doc.sources:
             return
         if index is None:
-            index = self._choose_source("回路図PDFをプレビュー", "プレビューする回路図PDF:")
+            index = self._choose_source("回路図をプレビュー", "プレビューする回路図PDF:")
             if index is None:
                 return
         if not doc.sources[index].pdf:
@@ -1181,7 +1503,7 @@ class MainWindow(QMainWindow):
         path = Path(doc.sources[index].pdf)
         if not path.exists():
             QMessageBox.information(
-                self, "回路図PDFのプレビュー",
+                self, "回路図のプレビュー",
                 f"回路図PDFが見つかりません。\n{path}\n\n"
                 "場所が変わったときは「PDFを編集」の「更新」で選び直してください。")
             return
@@ -1202,7 +1524,7 @@ class MainWindow(QMainWindow):
         try:
             win = PdfPreviewWindow(path, self)
         except Exception as ex:
-            QMessageBox.warning(self, "回路図PDFのプレビュー", f"PDFを表示できませんでした。\n{ex}")
+            QMessageBox.warning(self, "回路図のプレビュー", f"PDFを表示できませんでした。\n{ex}")
             return
         self._preview = win
         # 閉じたら覚えている参照も消す(あとから開いた別のプレビューは消さない)
@@ -1251,6 +1573,150 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "新しい部品リストを作りました。各分類の「+ 部品を追加」から部品を入れてください。", 6000)
         return True
+
+    # ================= テンプレート =================
+    def register_template(self):
+        """「ファイル → テンプレートとして登録」。同じ名前があれば、上書きするかを聞く。"""
+        title = "テンプレートとして登録"
+        if self.doc is None:
+            return
+        if not self.doc.all_lines():
+            QMessageBox.information(self, title, "部品リストに部品がありません。")
+            return
+        team_dir = self.settings.team_dir
+        try:
+            folder = templates.save_dir(team_dir)
+        except OSError as ex:
+            QMessageBox.warning(self, title, f"登録できません。{NL}{ex}")
+            return
+        where = "チームの共有フォルダ(メンバー全員が使えます)" if team_dir else "このパソコン"
+        name, ok = QInputDialog.getText(
+            self, title, "この部品リストを、テンプレートとして登録します。" + NL
+            + "部品数・在庫・必要数は入れません。" + NL + f"登録する場所: {where}" + NL + NL + "テンプレートの名前:",
+            text=Path(self.doc.stem).name)
+        name = name.strip()
+        if not ok or not name:
+            return
+        over = next((t for t in templates.list_templates(team_dir)
+                     if t.name == name and t.path.parent == folder), None)
+        if over is not None and QMessageBox.question(
+                self, title, f"「{name}」という名前のテンプレートが、すでにあります。{NL}"
+                "いまの部品リストの内容で上書きしますか?(元の内容には戻せません)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            templates.save_template(self.doc, name, team_dir, self.settings.user_name, over)
+        except Exception as ex:
+            QMessageBox.warning(self, title, f"登録できませんでした。{NL}{folder}{NL}{ex}")
+            return
+        self.statusBar().showMessage(f"テンプレート「{name}」を登録しました", 6000)
+
+    def _delete_template(self, t) -> bool:
+        who = "チームの全員が使えなくなります。" if t.shared else ""
+        if QMessageBox.question(
+                self, "テンプレートを削除", f"テンプレート「{t.name}」を削除しますか?{NL}{who}元に戻せません。{NL}"
+                "(このテンプレートから作った部品リストは、そのまま残ります)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        try:
+            t.path.unlink(missing_ok=True)
+        except OSError as ex:
+            QMessageBox.warning(self, "テンプレートを削除", f"削除できませんでした。{NL}{ex}")
+            return False
+        return True
+
+    def new_from_template(self) -> bool:
+        """「ファイル → テンプレートから部品リストを作成」: 新しい部品リスト(未保存)を作り、単価を確かめる。"""
+        dlg = TemplateDialog(templates.list_templates(self.settings.team_dir), self._delete_template, self)
+        if not dlg.exec():
+            return False
+        t = dlg.template()
+        if t is None or not self.maybe_save():
+            return False
+        self._set_document(t.load(), None)
+        self._set_modified(True)  # まだどこにも保存していないので、閉じるときに聞く
+        self.statusBar().showMessage(
+            f"テンプレート「{t.name}」から作りました。Ctrl+S で名前を付けて保存してください。", 10000)
+        if dlg.check_prices():
+            self.check_prices()
+        return True
+
+    def check_prices(self):
+        """URL を読み直し、変わった単価を入れるかを聞く。なくなった商品も知らせる。ほかの項目は変えない。"""
+        client = self._digikey_client()
+        rows: dict[tuple, PriceRow] = {}
+        for line in self.lines:
+            for r in line.references:
+                o = line.order_for(r)
+                url = o.url.strip()
+                if price_check.can_check(url, client):
+                    row = rows.setdefault((url, o.unit_price), PriceRow(
+                        [], o.product_name or line.name_for(r), url, o.unit_price))
+                    row.refs.append(r)
+        urls = list(dict.fromkeys(url for url, _ in rows))
+        if not urls:
+            return
+        doc = self.doc
+        dlg = QProgressDialog("商品ページで単価を確かめています…", "やめる", 0, len(urls), self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        relay, loop, stop, box = _PdfWatchRelay(), QEventLoop(), threading.Event(), []
+
+        def on_done(value):
+            if isinstance(value, int):
+                if not stop.is_set():
+                    dlg.setValue(value)
+                    dlg.setLabelText(f"商品ページで単価を確かめています…({value} / {len(urls)})")
+                return
+            box.append(value)
+            loop.quit()
+        relay.done.connect(on_done, Qt.QueuedConnection)
+        dlg.canceled.connect(stop.set)
+        dlg.canceled.connect(loop.quit)
+
+        def work():
+            try:
+                relay.done.emit(price_check.check_urls(urls, client, relay.done.emit, stop.is_set))
+            except RuntimeError:  # 読んでいるあいだにウィンドウが閉じた
+                pass
+        threading.Thread(target=work, daemon=True).start()
+        loop.exec()
+        dlg.canceled.disconnect()
+        dlg.close()
+        dlg.deleteLater()
+        if stop.is_set() or not box or self.doc is not doc:
+            self.statusBar().showMessage("単価の確認をやめました。単価はテンプレートのままです。", 8000)
+            return
+        results = box[0]
+        changed, gone = [], []
+        for row in rows.values():
+            res = results[row.url]
+            if res.changed(row.old):
+                row.new, row.pack = res.price, res.pack
+                changed.append(row)
+            elif res.status == price_check.GONE:
+                gone.append(row)
+        failed = sum(r.status == price_check.ERROR or r.status == price_check.OK and r.price is None
+                     for r in results.values())
+        if not (changed or gone or failed):
+            self.statusBar().showMessage(f"{len(urls)} 件の商品を確かめました。単価は変わっていません。", 8000)
+            return
+        ask = PriceDialog(changed, gone, failed, self)
+        if not ask.exec():
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        changes = {}
+        for row in ask.chosen():
+            for r in row.refs:
+                before = self.current_row_dict(r)
+                changes[r] = (before, dict(before, unit_price=row.new, updated=now))
+        self.apply_row_orders({r: a for r, (_, a) in changes.items()})
+        self.undo_stack.push(RowOrderCommand(self, changes, f"{len(changes)} 個の部品の単価を更新"))
+        self.statusBar().showMessage(f"{len(changes)} 個の部品の単価を変えました(Ctrl+Z で戻せます)", 8000)
 
     def merge_lists(self) -> bool:
         """保存した部品リストをいくつか選び、合わせた新しい部品リスト(未保存)を開く。
@@ -1398,7 +1864,7 @@ class MainWindow(QMainWindow):
         try:
             self.db.load()  # 他のメンバーが共有DBを更新している場合に備えて読み直す
         except Exception as ex:
-            QMessageBox.warning(self, "部品データベース", f"部品データベースを読めませんでした。\n{ex}")
+            QMessageBox.warning(self, "部品ライブラリ", f"部品ライブラリを読めませんでした。\n{ex}")
 
     def _rebuild_lines(self):
         """部品リストから一覧を作り直す。"""
@@ -1406,7 +1872,7 @@ class MainWindow(QMainWindow):
             self.lines = []
         else:
             # 編集した行の内容は doc.rows に入っている。部品DBの内容は自動では入れない
-            # (「データベースから部品を登録する」で手で入れる。ユーザーの要望)
+            # (「ライブラリから部品情報を入力」で手で入れる。ユーザーの要望)
             self.lines, self._last_hit = self.doc.build_lines(
                 self.settings.exclude_mounting_holes, None)
         # 回路図の部品がない(新しく作った)部品リストでは、部品のない分類も出して
@@ -1452,7 +1918,7 @@ class MainWindow(QMainWindow):
     def _write(self, path: Path) -> bool:
         """部品リストのファイルに保存する。
 
-        部品データベースには書かない(登録は「この部品をデータベースに登録する」で手で行う。
+        部品ライブラリには書かない(登録は「この部品をライブラリに登録する」で手で行う。
         ユーザーの要望)。
         """
         try:
@@ -1500,6 +1966,48 @@ class MainWindow(QMainWindow):
         self.btn_zoom_out.setEnabled(percent > ZOOM_MIN)
         self.settings.table_zoom = percent
         self._width_timer.start()
+
+    def set_theme(self, mode: str):
+        """配色を選ぶ(Windows の設定に合わせる・明るい・暗い)。すぐに変わり、次に起動したときも同じ。"""
+        self.act_themes[mode].setChecked(True)
+        if self.settings.theme != mode:
+            self.settings.theme = mode
+            self.settings.save()
+        theme.set_mode(mode)
+
+    def reset_view(self):
+        """「設定 → 表示の設定 → 表示を初期化」: 覚えている表示の設定を、最初の状態に戻す。部品リストやほかの設定は変えない。"""
+        if QMessageBox.question(
+                self, "表示を初期化",
+                "表示の設定を、最初の状態に戻しますか?(Ctrl+Z では戻せません)" + NL + NL
+                + "戻すもの:" + NL
+                + "・列の幅と、表の拡大・縮小" + NL
+                + "・一覧で表示 / まとめて表示" + NL
+                + "・種類ごとの折りたたみ" + NL
+                + "・「選択中の部品」の幅と折りたたみ" + NL
+                + "・PDFをドラッグする欄の折りたたみ" + NL
+                + "・ウィンドウの大きさ" + NL
+                + "・配色(Windows の設定に合わせる)" + NL + NL
+                + "部品リスト・部品ライブラリ・ほかの設定は変わりません。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        first = Settings()  # 最初の値
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+        area = self.screen().availableGeometry()
+        self.resize(min(WINDOW_SIZE[0], area.width()), min(WINDOW_SIZE[1], area.height()))
+        self.set_theme(first.theme)
+        self.tree.reset_column_widths()
+        self.tree.set_zoom(first.table_zoom, show=False)
+        self.tree.expand_categories()
+        self.set_grouped_view(first.view_grouped)
+        self.set_drop_collapsed(first.drop_collapsed)
+        self.set_detail_collapsed(first.detail_collapsed)
+        self._detail_width = DETAIL_WIDTH
+        self.split.setSizes([max(sum(self.split.sizes()) - DETAIL_WIDTH, 0), DETAIL_WIDTH])
+        self._width_timer.stop()
+        self.settings.save()
+        self.statusBar().showMessage("表示を最初の状態に戻しました", 5000)
 
     def closeEvent(self, e):
         if self.maybe_save():
@@ -1709,6 +2217,9 @@ class MainWindow(QMainWindow):
             if diff.is_empty and same_pdf:
                 self.statusBar().showMessage("回路図PDFに変更はありませんでした。", 5000)
                 return
+            old = self.doc.sources[index].pdf  # 別のPDFにしても、元の KiCad の回路図は同じ
+            if old in self.settings.sch_paths:
+                self.settings.sch_paths.setdefault(str(path), self.settings.sch_paths[old])
             before = self.doc.snapshot()
             diff = self.doc.replace_source(index, new_parts, path)
             self._dismiss_pdf(str(path))  # Ctrl+Z で戻したときに、同じPDFをまた知らせない
@@ -1717,6 +2228,136 @@ class MainWindow(QMainWindow):
         self.settings.last_pdf_dir = str(path.parent)
         self.settings.save()
         self._show_diff(path, diff)
+
+    # ================= KiCad の回路図から更新 =================
+    def update_from_kicad(self, index: int | None = None, repick: bool = False):
+        """KiCad の回路図(.kicad_sch)から回路図PDFを作り直し、部品リストに取り込む。
+        初めてのとき(repick なら毎回)は、回路図を選んでもらい、PDFを上書きする前に確かめる。"""
+        if self.doc is None or not self.doc.sources or self._kicad_busy:
+            return
+        title = "KiCad から更新"
+        cli = kicad_cli.find_cli()
+        if cli is None:
+            QMessageBox.information(self, title, "このパソコンに KiCad(7 以降)が見つかりません。" + NL
+                                    + "KiCad でPDFを出し直して、「ツール → 回路図のPDFを更新…」で取り込んでください。")
+            return
+        if index is None:
+            index = self._choose_source(title, "更新する回路図(基板):")
+            if index is None:
+                return
+        pdf_text = self.doc.sources[index].pdf
+        pdf = Path(pdf_text)
+        if not pdf_text or not pdf.parent.is_dir():
+            QMessageBox.warning(self, title, "回路図PDFを置いていたフォルダが見つかりません。" + NL
+                                + "先に「ツール → 回路図のPDFを更新…」で、回路図PDFを選び直してください。")
+            return
+        sch_text = self.settings.sch_paths.get(pdf_text, "")
+        first = repick or not sch_text or not Path(sch_text).is_file()
+        if not sch_text and not repick and not self._explain_kicad(pdf):
+            return
+        if first:
+            start = sch_text if Path(sch_text).is_file() and sch_text else kicad_cli.guess_sch(pdf) or pdf.parent
+            sch_text = select_file(self, f"{pdf.name} の元の、KiCad の回路図を選ぶ", str(start),
+                                   "KiCad の回路図", "*" + kicad_cli.SCH_SUFFIX)
+            if not sch_text:
+                return
+            root = kicad_cli.root_of(Path(sch_text))
+            if root != Path(os.path.normpath(sch_text)) and QMessageBox.question(
+                    self, title, f"{Path(sch_text).name} は、{root.name} の中のシートです。" + NL
+                    + f"一番上の回路図({root.name})を使いますか?" + NL
+                    + "(「いいえ」にすると、選んだシートの部品だけになります)",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+                sch_text = str(root)
+        sch, doc = Path(sch_text), self.doc
+
+        with tempfile.TemporaryDirectory(prefix="KiItems_", ignore_cleanup_errors=True) as d:
+            tmp = Path(d) / "sch.pdf"
+            parts, error = self._run_busy("KiCad の回路図からPDFを作っています…",
+                                          lambda: kicad_cli.export_and_read(cli, sch, tmp))
+            if error is not None:
+                QMessageBox.warning(self, title, f"回路図からPDFを作れませんでした。{NL}{sch}{NL}{NL}{error}" + NL * 2
+                                    + "回路図PDFと部品リストは変えていません。")
+                return
+            # PDFを作っているあいだに、共有モードでほかの人が基板を変えたかもしれない
+            if (self.doc is not doc or index >= len(doc.sources) or doc.sources[index].pdf != pdf_text):
+                self.statusBar().showMessage("回路図PDFの一覧が変わったので、更新をやめました。もう一度押してください。", 6000)
+                return
+            if first and not self._confirm_sch(index, sch, pdf, parts):
+                return
+            try:
+                shutil.copyfile(tmp, pdf)
+            except OSError as ex:
+                QMessageBox.warning(self, title, f"回路図PDFに書き込めませんでした。{NL}{pdf}{NL}{NL}"
+                                    "ほかのアプリで開いているときは、閉じてからもう一度押してください。" + NL * 2 + str(ex))
+                return
+        self.settings.sch_paths[pdf_text] = str(sch)
+        self.settings.save()
+        self._pdf_states[pdf_text] = check_pdf(pdf_text)  # いま書いたPDFを、また知らせない
+        self._dismiss_sch(pdf_text)
+        changed = not doc.diff_parts(parts, index).is_empty
+        self.update_from_pdf(pdf, index)
+        if not changed:
+            self.statusBar().showMessage("回路図PDFを作り直しました。部品に変更はありませんでした。", 6000)
+        self._update_pdf_bar()
+
+    def _explain_kicad(self, pdf: Path) -> bool:
+        """まだ回路図を選んでいないPDFで初めて押したとき、選ぶ画面の前に出す説明(文面はユーザーと決めた)。"""
+        box = QMessageBox(QMessageBox.Information, "KiCad から更新",
+                          "このPDFの元になった、KiCad の回路図を選んでください", parent=self)
+        box.setTextFormat(Qt.PlainText)
+        box.setStyleSheet("QLabel#qt_msgbox_label { font-weight: bold; }")
+        box.setInformativeText(
+            f"PDF：{pdf.name}{NL}選ぶファイル：KiCad の回路図（{kicad_cli.SCH_SUFFIX}）{NL}{NL}"
+            f"選んだ回路図からPDFを作り直し（上書き）、変わった部品を取り込みます。{NL}"
+            "選ぶのは最初の1回だけです。KiCad で回路図を保存してから進めてください。")
+        ok = box.addButton("回路図を選ぶ…", QMessageBox.AcceptRole)
+        box.setDefaultButton(ok)
+        box.setEscapeButton(box.addButton("キャンセル", QMessageBox.RejectRole))
+        box.exec()
+        chosen = box.clickedButton() is ok
+        box.deleteLater()
+        return chosen
+
+    def _confirm_sch(self, index: int, sch: Path, pdf: Path, parts: list[Part]) -> bool:
+        """初めて回路図を選んだとき: 違う回路図でPDFを上書きしないように、確かめる。"""
+        holes = self.settings.exclude_mounting_holes
+        diff = self.doc.diff_parts(parts, index, lambda p: is_bom_target(p, holes))
+        counts = "、".join(f"{label} {len(refs)} 個" for label, refs in (
+            ("増える部品", diff.added), ("消える部品", diff.removed), ("変わる部品", diff.changed)) if refs)
+        return QMessageBox.question(
+            self, "KiCad から更新",
+            f"この回路図から、回路図PDFを作り直します。{NL}{NL}回路図: {sch}{NL}PDF: {pdf}{NL}"
+            f"部品: {counts or '変わりません'}{NL}{NL}"
+            f"いまのPDFは上書きされ、元に戻せません。よろしいですか?{NL}(次からは確認せずに更新します)",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
+    def _run_busy(self, text: str, work):
+        """時間のかかる処理を別のスレッドで行い、終わるまで待つ(画面は固まらない)。戻り値: (結果, エラー)。"""
+        box: list = [None, None]
+        relay, loop = _PdfWatchRelay(), QEventLoop()
+        relay.done.connect(lambda _: loop.quit(), Qt.QueuedConnection)
+        dlg = QProgressDialog(text, "", 0, 0, self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(300)
+
+        def run():
+            try:
+                box[0] = work()
+            except Exception as ex:
+                box[1] = ex
+            relay.done.emit(None)
+
+        self._kicad_busy = True
+        try:
+            threading.Thread(target=run, daemon=True).start()
+            loop.exec()
+        finally:
+            self._kicad_busy = False
+            dlg.close()
+            dlg.deleteLater()
+        return box[0], box[1]
 
     def _push_doc_state(self, text: str, before: tuple):
         """doc を変えたあとに呼ぶ: 一覧を作り直し、「戻る」に記録する。"""
@@ -1807,6 +2448,10 @@ class MainWindow(QMainWindow):
         before = self.doc.snapshot()
         old = s.name
         new = self.doc.rename_source(index, name)
+        widths = self.tree.column_widths
+        if f"board:{old}" in widths:  # 自分で変えた列の幅は、名前を変えても同じ
+            widths[f"board:{new}"] = widths[f"board:{old}"]
+            self._width_timer.start()
         i = self.cb_board.findData(old)
         if i >= 0:
             self.cb_board.setItemData(i, new)  # この基板で絞り込んでいれば、名前を変えたあとも続ける
@@ -1901,6 +2546,40 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"追加した部品を削除しました: {part.name}(Ctrl+Z で戻せます)", 4000)
 
+    def _show_edit_error(self, message: str):
+        QMessageBox.warning(self, "入力エラー", message)
+
+    def _on_count_edited(self, refs: list[str], total: int):
+        """手で追加した部品の部品数。同じ部品を何回か足してまとまった行では、1つ目に残り全部を入れる。"""
+        if self.doc is None:
+            return
+        new = {r: 1 for r in refs}
+        new[refs[0]] = total - (len(refs) - 1)
+        changes = {r: (old, n) for r, n in new.items()
+                   if (old := self.doc.manual_count(r)) is not None and old != n}
+        if not changes:
+            return
+        self.undo_stack.push(ManualCountCommand(self, changes, f"{compact_refs(refs)} の部品数"))
+        self.apply_manual_counts(changes, f"部品数を {total} 個にしました(Ctrl+Z で戻せます)")
+
+    def apply_manual_counts(self, changes: dict[str, tuple[int, int]], message: str):
+        """部品数を入れる。前の数と違うもの(共有モードで、ほかの人が変えた・消した部品)はそのままにする。
+        表で入力を確定している途中に呼ばれるので、ここで一覧を作り直してはいけない(_rebuild_lines を呼ぶと、
+        入力中のマスが消えてアプリが落ちる)。refresh_ref で、確定が終わってから作り直す。"""
+        if self.doc is None:
+            return
+        for ref, (before, after) in changes.items():
+            if self.doc.manual_count(ref) != before:
+                continue
+            self.doc.set_manual_count(ref, after)
+            line = self.tree._line_by_ref.get(ref)
+            if line is not None:
+                line.counts[ref] = after
+                self.tree.refresh_ref(ref)
+        self._set_modified(True)
+        self.statusBar().showMessage(message, 4000)
+        self._after_order_change()
+
     def apply_manual(self, part: ManualPart, present: bool, message: str):
         """「戻る」「進む」で、手で追加した部品を足す / 消す。"""
         if self.doc is None:
@@ -1930,7 +2609,7 @@ class MainWindow(QMainWindow):
             self.tree.select_ref(refs[0])
         names = "、".join(refs)
         self.statusBar().showMessage(message or (
-            f"非表示にしました: {names}(「設定 → 非表示にした部品」で戻せます)" if hide
+            f"非表示にしました: {names}(「ツール → 非表示にした部品」で戻せます)" if hide
             else f"表示に戻しました: {names}"), 5000)
 
     def show_hidden_parts(self):
@@ -1971,12 +2650,23 @@ class MainWindow(QMainWindow):
             if sid and a.get("supplier") != sid:
                 a["supplier"] = sid
                 auto = sid
+        # 秋月電子からほかのお店にしたら、秋月の販売コードだけを消す(ユーザーの要望。URL・単価・商品名は残す)
+        cleared = False
+        for r, (b, a) in changes.items():
+            if a.get("part_no") and a.get("part_no") == b.get("part_no") \
+                    and part_no_left_behind(b.get("supplier") or "", a.get("supplier") or ""):
+                a["part_no"] = ""
+                cleared = True
         self.apply_row_orders({r: a for r, (_, a) in changes.items()})
         first, (before, after) = next(iter(changes.items()))
         who = first if len(changes) == 1 else f"{compact_refs(list(changes))}({len(changes)}個)"
         self.undo_stack.push(RowOrderCommand(self, changes, _describe_change(who, before, after)))
         if auto:
             self.statusBar().showMessage(f"URL から、発注先を「{supplier_name(auto)}」にしました"
+                                         + ("。秋月電子の販売コードは消しました" if cleared else "")
+                                         + "(Ctrl+Z で戻せます)", 6000)
+        elif cleared:
+            self.statusBar().showMessage("発注先を変えたので、秋月電子の販売コードを消しました"
                                          "(Ctrl+Z で戻せます)", 6000)
         # URL に秋月電子・DigiKey の商品ページを入れたら、商品名・品番・金額を読む
         by_url: dict[str, list[str]] = {}
@@ -2117,6 +2807,8 @@ class MainWindow(QMainWindow):
                 n.product_name = result["name"]
             if result["part_no"]:
                 n.part_no = result["part_no"]
+            elif part_no_left_behind(o.supplier, n.supplier):
+                n.part_no = ""
             if result["price"] is not None:
                 n.unit_price = result["price"]
             n.note = note_with_pack(n.note, result.get("pack", ""))  # 1パック5個入 など(秋月電子)
@@ -2135,7 +2827,7 @@ class MainWindow(QMainWindow):
         line = self.tree._line_by_ref.get(ref) if ref else None
         if self.doc is None or line is None:
             return
-        if line.quantity < 2:
+        if len(line.references) < 2:
             QMessageBox.information(
                 self, "同じ種類のパーツにまとめて反映する",
                 f"{ref} と同じ種類(値とフットプリントが同じ)のパーツは、ほかにありません。")
@@ -2202,7 +2894,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{who} を{what}しました(Ctrl+Z で戻せます)", 5000)
         self._update_detail()
 
-    # ================= 部品データベース =================
+    # ================= 部品ライブラリ =================
     def _ensure_db(self) -> bool:
         """部品DBの場所が決まっていなければ、決める画面を出す。使えるようになれば True。"""
         if self.db.configured:
@@ -2218,15 +2910,15 @@ class MainWindow(QMainWindow):
         while not self.db.exists:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("部品データベース")
-            box.setText(f"部品データベースが見つかりません。\n{self.db.path}")
+            box.setWindowTitle("部品ライブラリ")
+            box.setText(f"部品ライブラリが見つかりません。\n{self.db.path}")
             box.setInformativeText(
                 "ファイルやフォルダの名前・場所を変えた場合は、「選び直す」で今のファイルを選んでください。\n"
                 "Google ドライブにある場合は、パソコン版の Google ドライブを起動してから「もう一度確かめる」を押してください。")
             pick = box.addButton("選び直す…", QMessageBox.AcceptRole)
             retry = box.addButton("もう一度確かめる", QMessageBox.ActionRole)
             new = box.addButton("新しく作る", QMessageBox.ActionRole)
-            new.setToolTip("登録が0件の部品データベースを、この場所に作ります")
+            new.setToolTip("登録が0件の部品ライブラリを、この場所に作ります")
             later = box.addButton("あとで", QMessageBox.RejectRole)
             box.setDefaultButton(pick)
             box.setEscapeButton(later)
@@ -2240,7 +2932,7 @@ class MainWindow(QMainWindow):
                 try:
                     self._create_db_file()
                 except OSError as ex:
-                    QMessageBox.warning(self, "部品データベース", f"作れませんでした。\n{ex}")
+                    QMessageBox.warning(self, "部品ライブラリ", f"作れませんでした。\n{ex}")
             else:
                 self.db = PartsDB("", self.settings.user_id)  # 設定の場所はそのまま(次の起動でまた確かめる)
                 self._rebuild_lines()
@@ -2257,7 +2949,7 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self.db.path).parent)))
 
     def setup_db(self, first_run: bool = False):
-        """部品DBの場所を決める(「設定 → 部品データベースの場所を設定」・初めて起動したとき)。"""
+        """部品DBの場所を決める(部品ライブラリの画面の「場所を設定」・初めて起動したとき)。"""
         dlg = DbSetupDialog(str(self.db.path) if self.db.configured else "", first_run, self)
         dlg.exec()
         choice = dlg.choice()
@@ -2265,15 +2957,15 @@ class MainWindow(QMainWindow):
         if choice == JOIN:
             start = s.team_dir or ("G:\\" if Path("G:/").exists() else "")
             folder = QFileDialog.getExistingDirectory(
-                self, "チームの共有フォルダ(部品データベースのあるフォルダ)を選ぶ", start)
+                self, "チームの共有フォルダ(部品ライブラリのあるフォルダ)を選ぶ", start)
             if not folder:
                 return
             has_db = team.team_db_path(folder).exists() or Path(
                 str(team.team_db_path(folder)) + "_KiItems").exists()
             if not has_db:
                 ans = QMessageBox.question(
-                    self, "部品データベース",
-                    f"このフォルダには、まだ部品データベースがありません。\n{folder}\n\n"
+                    self, "部品ライブラリ",
+                    f"このフォルダには、まだ部品ライブラリがありません。\n{folder}\n\n"
                     "ここに新しく作りますか?(メンバーは、このフォルダを選ぶと参加できます)",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
                 if ans != QMessageBox.Yes:
@@ -2284,8 +2976,8 @@ class MainWindow(QMainWindow):
             if not is_cloud_path(folder):
                 messages.append("※ このフォルダは Google ドライブの中ではないようです。"
                                 "ほかの人と共有するには、Google ドライブの共有フォルダを選んでください。")
-            self._after_db_change(("部品データベースに参加しました。" if has_db
-                                   else "部品データベースを新しく作りました。") + NL + NL.join(messages))
+            self._after_db_change(("部品ライブラリに参加しました。" if has_db
+                                   else "部品ライブラリを新しく作りました。") + NL + NL.join(messages))
         elif choice == LOCAL:
             s.team_dir = ""
             s.db_path = str(default_db_path())
@@ -2293,8 +2985,8 @@ class MainWindow(QMainWindow):
             try:
                 self._create_db_file()
             except OSError as ex:
-                QMessageBox.warning(self, "部品データベース", f"作れませんでした。\n{ex}")
-            self._after_db_change(f"部品データベースを、このパソコンだけで使います。\n{s.db_path}")
+                QMessageBox.warning(self, "部品ライブラリ", f"作れませんでした。\n{ex}")
+            self._after_db_change(f"部品ライブラリを、このパソコンだけで使います。\n{s.db_path}")
         elif choice == FILE:
             self.change_db_path()
 
@@ -2305,7 +2997,7 @@ class MainWindow(QMainWindow):
         self._rebuild_lines()
         self._update_share_label()
         if message:
-            QMessageBox.information(self, "部品データベース", message)
+            QMessageBox.information(self, "部品ライブラリ", message)
 
     def _apply_team_dir(self, new_team: str) -> list[str] | None:
         """チームの共有フォルダを使う: 部品DBをそこにし(なければ今の部品DBを写す)、発注先の一覧を共有する。
@@ -2318,8 +3010,8 @@ class MainWindow(QMainWindow):
             s.db_path = str(db_path)
             self.db = PartsDB(db_path, s.user_id)
             self._create_db_file()
-            messages.append(f"部品データベース: {db_path}"
-                            + ("(いままでの部品データベースを写しました)" if copied else ""))
+            messages.append(f"部品ライブラリ: {db_path}"
+                            + ("(いままでの部品ライブラリを写しました)" if copied else ""))
             ids = team.load_team_suppliers(new_team)
             if ids:
                 s.suppliers = with_required_suppliers([normalize_supplier(i) for i in ids])
@@ -2328,22 +3020,26 @@ class MainWindow(QMainWindow):
                 team.save_team_suppliers(new_team, s.suppliers)
                 messages.append("発注先の一覧: いまの一覧をチームの一覧にしました")
         except OSError as ex:
-            QMessageBox.warning(self, "部品データベース", f"チームの共有フォルダを使えませんでした。\n{ex}")
+            QMessageBox.warning(self, "部品ライブラリ", f"チームの共有フォルダを使えませんでした。\n{ex}")
             return None
         return messages
 
     def _first_run(self):
-        """初めて起動したとき: 部品DBの場所がまだ決まっていなければ聞く(1回だけ)。"""
+        """初めて起動したとき: 部品DBの場所がまだ決まっていなければ聞く(1回だけ)。
+        そのあとに「ソフトを初めて使う人へ」を出す(「次回以降起動時に表示しない」を選ぶまで、起動のたびに)。"""
         if self.settings.db_setup_asked:
             self._check_db()
-            return
-        self.settings.db_setup_asked = True
-        self.settings.save()
-        if not self.db.configured:
-            self.setup_db(first_run=True)
+        else:
+            self.settings.db_setup_asked = True
+            self.settings.show_start_guide = True
+            self.settings.save()
+            if not self.db.configured:
+                self.setup_db(first_run=True)
+        if self.settings.show_start_guide:
+            self.show_start_guide()
 
     def register_to_db(self):
-        """「この部品をデータベースに登録する」: 選んだ部品の情報(リファレンス以外)を、確かめてから登録する。"""
+        """「この部品をライブラリに登録する」: 選んだ部品の情報(リファレンス以外)を、確かめてから登録する。"""
         if not self._ensure_db():
             return
         refs, line = self.tree.current_refs() if self.tree else [], self._selected_line()
@@ -2356,20 +3052,29 @@ class MainWindow(QMainWindow):
         if not dlg.exec():
             return
         entry.order.note = dlg.note()
+        old = dlg.overwrite()
         try:
             self.db.load()  # 書く直前にも読み直し、他のメンバーの登録を消さない
-            self.db.add(entry)
+            if old is None:
+                self.db.add(entry)
+            else:  # 上書き。登録日は上書きした日になる(entry の registered のまま。ユーザーの指定)
+                now = next((e for e in self.db.entries if e.id == old.id), None)
+                if now is None or now.to_dict() != old.to_dict():
+                    raise ValueError("上書きする登録を、ほかの人が削除したか、書き換えました。"
+                                     "もう一度やり直してください。")
+                entry.id = old.id
+                self.db.update(entry)
             self.db.save()
         except Exception as ex:
             QMessageBox.warning(self, "登録できません",
-                                f"部品データベースに登録できませんでした。\n{self.db.path}\n{ex}")
+                                f"部品ライブラリに登録できませんでした。\n{self.db.path}\n{ex}")
             return
         self.statusBar().showMessage(
-            f"データベースに登録しました: {entry.display_name}"
+            f"ライブラリ{'に登録しました' if old is None else 'の登録に上書きしました'}: {entry.display_name}"
             f"({supplier_name(entry.order.supplier)} {entry.order.part_no})", 6000)
 
     def fill_from_db(self):
-        """「データベースから部品を登録する」: 登録した部品を選んで、その情報を選んだ部品に入れる。"""
+        """「ライブラリから部品情報を入力」: 登録した部品を選んで、その情報を選んだ部品に入れる。"""
         if not self._ensure_db():
             return
         refs, line = self.tree.current_refs() if self.tree else [], self._selected_line()
@@ -2403,17 +3108,129 @@ class MainWindow(QMainWindow):
             return
         self.apply_row_orders({r: a for r, (_, a) in changes.items()})
         self.undo_stack.push(RowOrderCommand(
-            self, changes, f"{who} にデータベースの「{entry.display_name}」を登録"))
+            self, changes, f"{who} にライブラリの「{entry.display_name}」を登録"))
         self.statusBar().showMessage(
-            f"データベースの「{entry.display_name}」の情報を {who} に入れました(Ctrl+Z で戻せます)", 6000)
+            f"ライブラリの「{entry.display_name}」の情報を {who} に入れました(Ctrl+Z で戻せます)", 6000)
 
-    def edit_db(self):
-        """「設定 → 部品データベースを開く」: 部品データベースの登録を確かめ、直す・削除する。"""
-        if not self._ensure_db():
+    def fill_all_from_db(self):
+        """「部品リストを部品ライブラリから一括で反映する」(1.8.0、ユーザーの要望)。
+
+        値とフットプリントが同じ登録を、部品リスト全体(絞り込みに関係なく、非表示の部品は除く)に入れる。
+        候補が2件以上ある部品は、種類ごとに1回ずつ聞く。すでに発注先などが入っている部品があれば、
+        残すか置き換えるかを先に聞く。全部を1回の Ctrl+Z で戻せる。"""
+        title = "部品ライブラリから一括で反映"
+        if self.doc is None or not self._ensure_db():
+            return
+        if not self.lines:
+            QMessageBox.information(self, title, "部品リストに部品がありません。")
             return
         self._reload_db()
-        PickFromDbDialog(self.db, "", "", self._delete_db_entry, self, manage=True,
-                         save=self._update_db_entry, suppliers=self.settings.suppliers).exec()
+        doc = self.doc
+
+        def differs(o: OrderInfo, e: DbEntry) -> bool:
+            return filled_from(o, e) != o.to_dict()
+
+        plan, unknown = [], []  # (行, 候補)、登録がなく、まだ何も入っていない部品
+        filled = []             # すでに何か入っていて、ライブラリの内容とは違う部品
+        for line in self.lines:
+            found = self.db.candidates(line)
+            if found:
+                plan.append((line, found))
+                filled += [r for r in line.references if has_order(line.order_for(r))
+                           and all(differs(line.order_for(r), e) for e in found)]
+            else:
+                unknown += [r for r in line.references if not has_order(line.order_for(r))]
+        if not plan:
+            QMessageBox.information(self, title, "部品リストの部品と、値とフットプリントが同じ登録が、"
+                                    "部品ライブラリにありません。")
+            return
+        replace_filled = False
+        if filled:
+            answer = self._ask_replace_filled(title, filled)
+            if answer is None:
+                return
+            replace_filled = answer
+
+        # 入れる部品を決める。候補が2件以上で、まだ決まらないものだけを聞く
+        jobs = []
+        for line, found in plan:
+            refs = [r for r in line.references if not has_order(line.order_for(r)) or r in filled and replace_filled]
+            if refs:
+                jobs.append((line, refs, found))
+        total, number, skipped = sum(len(found) > 1 for *_, found in jobs), 0, []
+        chosen: dict[str, DbEntry] = {}
+        for line, refs, found in jobs:
+            entry = found[0]
+            if len(found) > 1:
+                number += 1
+                size = f" / {line.size}" if line.size else ""
+                dlg = ChooseEntryDialog(f"{compact_refs(refs)}({line.count_of(refs)}個)", f"{line.value}{size}",
+                                        found, number, total, parent=self)
+                result = dlg.exec()
+                if result == ChooseEntryDialog.SKIP:
+                    skipped += refs
+                    continue
+                if not result:
+                    self.statusBar().showMessage("一括の反映をやめました。部品リストは変えていません。", 6000)
+                    return
+                entry = dlg.entry()
+            chosen.update(dict.fromkeys(refs, entry))
+        if self.doc is not doc:
+            return
+
+        # 聞いているあいだに、共有モードでほかの人が編集したかもしれないので、いまの内容に入れる
+        now = datetime.now().isoformat(timespec="seconds")
+        changes: dict[str, tuple[dict, dict]] = {}
+        for r, entry in chosen.items():
+            if r not in self.tree._line_by_ref:
+                continue
+            before = OrderInfo.from_dict(self.current_row_dict(r))
+            if has_order(before) and not (r in filled and replace_filled):
+                continue
+            if differs(before, entry):
+                changes[r] = (before.to_dict(), dict(filled_from(before, entry), updated=now))
+        if changes:
+            self.apply_row_orders({r: a for r, (_, a) in changes.items()})
+            self.undo_stack.push(RowOrderCommand(self, changes, f"ライブラリから {len(changes)} 個の部品に一括で反映"))
+        kept = [] if replace_filled else filled
+        lines = [f"{len(changes)} 個の部品に、ライブラリの内容を入れました(Ctrl+Z で戻せます)。" if changes
+                 else "新しく入れる内容はありませんでした。"]
+        rest = [(label, refs) for label, refs in (
+            ("入れないことにした部品", skipped), ("内容が入っていたので、そのまま残した部品", kept),
+            ("ライブラリに登録がない部品", unknown)) if refs]
+        if rest:
+            lines.append("")
+            lines += [f"{label}: {len(refs)} 個{NL}  {compact_refs(refs)}" for label, refs in rest]
+        QMessageBox.information(self, title, NL.join(lines))
+
+    def _ask_replace_filled(self, title: str, refs: list[str]) -> bool | None:
+        """すでに発注先などが入っている部品を、残す(False)か置き換える(True)か。やめたら None。"""
+        box = QMessageBox(QMessageBox.Question, title,
+                          f"すでに発注先などが入っている部品が {len(refs)} 個あります。", parent=self)
+        box.setTextFormat(Qt.PlainText)
+        box.setInformativeText(f"{compact_refs(refs)}{NL}{NL}ライブラリの内容に置き換えますか?{NL}"
+                               "「そのまま残す」にすると、まだ何も入っていない部品だけに入れます。")
+        keep = box.addButton("そのまま残す", QMessageBox.AcceptRole)
+        over = box.addButton("置き換える", QMessageBox.DestructiveRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(box.addButton("キャンセル", QMessageBox.RejectRole))
+        box.exec()
+        clicked = box.clickedButton()
+        answer = False if clicked is keep else True if clicked is over else None
+        box.deleteLater()
+        return answer
+
+    def edit_db(self):
+        """「ツール → 部品ライブラリを開く」: 部品ライブラリの登録を確かめ、直す・削除する。
+        右上のボタンで、部品ライブラリの場所を変える・フォルダを開く。"""
+        while self._ensure_db():
+            self._reload_db()
+            dlg = PickFromDbDialog(self.db, "", "", self._delete_db_entry, self, manage=True,
+                                   save=self._update_db_entry, suppliers=self.settings.suppliers,
+                                   open_folder=self._open_db_folder)
+            if dlg.exec() != PickFromDbDialog.CHANGE_PLACE:
+                return
+            self.setup_db()  # 決めたら(やめても)、今の場所の部品ライブラリを開き直す
 
     def _update_db_entry(self, entry: DbEntry) -> bool:
         """「部品情報の編集」の保存。"""
@@ -2424,7 +3241,7 @@ class MainWindow(QMainWindow):
             self.db.save()
             return True
         except Exception as ex:
-            QMessageBox.warning(self, "保存できません", f"部品データベースに保存できませんでした。\n{ex}")
+            QMessageBox.warning(self, "保存できません", f"部品ライブラリに保存できませんでした。\n{ex}")
             return False
 
     def _delete_db_entry(self, entry: DbEntry) -> bool:
@@ -2435,7 +3252,7 @@ class MainWindow(QMainWindow):
             return True
         except Exception as ex:
             QMessageBox.warning(self, "削除できません",
-                                f"部品データベースから削除できませんでした。\n{ex}")
+                                f"部品ライブラリから削除できませんでした。\n{ex}")
             return False
 
     def _after_order_change(self):
@@ -2491,8 +3308,8 @@ class MainWindow(QMainWindow):
                     return
             else:
                 s.team_dir = ""
-                messages.append("チームの共有をやめました(部品データベースの場所は"
-                                "「設定 → 部品データベースの場所を設定」で変えられます)")
+                messages.append("チームの共有をやめました(部品ライブラリの場所は"
+                                "ツールバーの「部品ライブラリ」→「場所を設定」で変えられます)")
         s.save()
         self._refresh_supplier_choices()
         self._update_search_buttons()
@@ -2513,8 +3330,8 @@ class MainWindow(QMainWindow):
         if self.db.configured and not self.db.exists:
             start = str(self.db.path.parent)  # 見つからないファイルの名前は入れない(押し間違えて、空で作らないように)
         path, _ = QFileDialog.getSaveFileName(
-            self, "部品データベースのファイルを選ぶ(なければ、その場所に作ります)",
-            start, "部品データベース (*.json)",
+            self, "部品ライブラリのファイルを選ぶ(なければ、その場所に作ります)",
+            start, "部品ライブラリ (*.json)",
             options=QFileDialog.DontConfirmOverwrite)
         if not path:
             return
@@ -2527,12 +3344,12 @@ class MainWindow(QMainWindow):
                                                  self.settings.user_id, target.name)
                 if not copied:
                     PartsDB(target).save()
-                message = f"部品データベースを、次の場所に作りました。\n{target}" + (
+                message = f"部品ライブラリを、次の場所に作りました。\n{target}" + (
                     "\n\nいままでの登録を写しました(もとのファイルは残っています)。" if copied else "")
             db = PartsDB(target, self.settings.user_id)
         except (OSError, ValueError) as ex:  # 読めない・作れないときは、いままでの部品DBのまま
-            QMessageBox.warning(self, "部品データベース",
-                                f"このファイルは使えませんでした。部品データベースは変えていません。\n{target}\n\n{ex}")
+            QMessageBox.warning(self, "部品ライブラリ",
+                                f"このファイルは使えませんでした。部品ライブラリは変えていません。\n{target}\n\n{ex}")
             return
         self.db = db
         self.settings.db_path = str(target)
@@ -2598,6 +3415,7 @@ class MainWindow(QMainWindow):
             # 前に選んでいた部品の内容を残さない
             for lb in (self.lbl_refs, self.lbl_val, self.lbl_fp, self.lbl_mpn, self.lbl_desc):
                 lb.setText("-")
+            self._set_detail_order(None)
             self.ed_keyword.clear()
             self._sync_strip()
             return
@@ -2611,21 +3429,30 @@ class MainWindow(QMainWindow):
         self.btn_hide.setText("この部品を非表示にする" if len(refs) <= 1
                               else f"この{len(refs)}個の部品を非表示にする")
         if len(refs) > 1:  # まとめて表示でまとめた行
-            self.lbl_refs.setText(f"{compact_refs(refs)}({len(refs)}個)")
+            self.lbl_refs.setText(f"{compact_refs(refs)}({line.count_of(refs)}個)")
         elif len(line.references) > 1:
             self.lbl_refs.setText(f"{self.tree.current_ref()}"
                                   f"(同じ種類のパーツ: {compact_refs(line.references)})")
         else:  # 同じ種類がこの部品だけなら、リファレンスだけ(ユーザーの要望)
-            self.lbl_refs.setText(self.tree.current_ref() or "-")
+            n = line.count_of(refs)  # 手で追加した部品は、1つで2個以上のことがある
+            self.lbl_refs.setText((self.tree.current_ref() or "-") + (f"({n}個)" if n > 1 else ""))
         self.lbl_val.setText(line.value)
         self.lbl_fp.setText("(手で追加した部品)" if line.manual else (line.footprint or "-"))
         self.lbl_mpn.setText(line.mpn or "(未入力)")
         self.lbl_desc.setText(line.description or "-")
         ref = self.tree.current_ref()
+        self._set_detail_order(line.order_for(ref))
         self.ed_keyword.setText(line.keyword_for_row(ref))
         self.btn_url.setEnabled(bool(line.order_for(ref).url))
-        self._set_same_button(line.quantity > 1)
+        self._set_same_button(len(line.references) > 1)
         self._sync_strip()
+
+    def _set_detail_order(self, o: OrderInfo | None):
+        """右のパネルの商品名・URL・メモ。"""
+        for lb, text in ((self.lbl_product, o.product_name if o else ""), (self.lbl_note, o.note if o else "")):
+            lb.setText(text or "-")
+            lb.setToolTip(html.escape(text))
+        self.lbl_url.set_url(o.url if o else "")
 
     def _set_same_button(self, usable: bool):
         """右のパネルの「同じ種類の…」ボタン。
@@ -2647,10 +3474,10 @@ class MainWindow(QMainWindow):
             b.setToolTip("この行の発注先・販売コード・単価・商品名・URL・メモを、"
                          "同じ種類のパーツにも入れます(入れる前に確認します)")
             b.setEnabled(usable)
-        b.setIcon(action_icon(icon))
+        set_icon(b, action_icon, icon)
         for tool, src in getattr(self, "strip_buttons", []):  # 折りたたんだときのアイコンの列も
             if src is b:
-                tool.setIcon(action_icon(icon, padded=False))
+                set_icon(tool, action_icon, icon, padded=False)
 
     def _on_same_button(self):
         if self.settings.view_grouped:
@@ -2754,7 +3581,7 @@ class MainWindow(QMainWindow):
         ans = QMessageBox.question(
             self, "部品の非表示",
             f"{what}を非表示にしますか?\n\n"
-            "非表示にした部品は、上の「設定」メニューの「非表示にした部品」から確認できます。",
+            "非表示にした部品は、上の「ツール」メニューの「非表示にした部品」から確認できます。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans == QMessageBox.Yes:
             self.set_hidden(refs, True)
@@ -2762,12 +3589,12 @@ class MainWindow(QMainWindow):
     def _update_summary(self):
         if not self.lines:
             self.lbl_summary.setText(
-                f"部品データベース: {self.db.path}" + ("(Google ドライブで共有)" if self.db.shared else "")
-                if self.db.configured else "部品データベース: 未設定(設定 → 部品データベースの場所を設定)")
+                f"部品ライブラリ: {self.db.path}" + ("(Google ドライブで共有)" if self.db.shared else "")
+                if self.db.configured else "部品ライブラリ: 未設定(ツールバーの「部品ライブラリ」で決められます)")
             return
         # 発注情報は行ごとなので、発注情報が同じ行どうしにまとめ直してから数える
         groups = split_by_order(self.lines)
-        unset = sum(len(l.references) for l in groups if not l.order.is_set)
+        unset = sum(l.quantity for l in groups if not l.order.is_set)
         total = sum(l.subtotal for l in groups if l.subtotal is not None)
         per = {}
         for l in groups:
@@ -2811,6 +3638,26 @@ class MainWindow(QMainWindow):
         win.show()
         win.raise_()
         win.activateWindow()
+
+    def show_start_guide(self):
+        """「ヘルプ → ソフトを初めて使う人へ」。最低限の使い方だけの短い説明。"""
+        win = getattr(self, "_start_guide", None)
+        if win is None or not shiboken6.isValid(win):
+            win = self._start_guide = HelpDialog(
+                self, START_TITLE, START_HTML, (620, 700),
+                {"kicad": self.show_kicad_guide, "help": self.show_help})
+            win.cb_hide = QCheckBox("次回以降起動時に表示しない")  # 左下(ユーザーの指定)
+            win.cb_hide.toggled.connect(self._set_start_guide_hidden)
+            win.bottom.insertWidget(0, win.cb_hide)
+        win.cb_hide.setChecked(not self.settings.show_start_guide)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _set_start_guide_hidden(self, hidden: bool):
+        if self.settings.show_start_guide == hidden:
+            self.settings.show_start_guide = not hidden
+            self.settings.save()
 
     def show_help(self):
         """「ヘルプ → 使い方」(F1)。閉じなくても作業を続けられるよう、別のウィンドウで出す。"""

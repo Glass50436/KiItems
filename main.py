@@ -3,43 +3,16 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QFont, QPalette, QColor
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
 from bomapp import APP_NAME, APP_VERSION
+from bomapp.core.config import Settings
 from bomapp.core.project import EXTENSION
 from bomapp.core.updater import clean_temp, mark_running
+from bomapp.gui import theme
 from bomapp.gui.icons import app_icon
 from bomapp.gui.main_window import MainWindow
-
-
-def light_palette() -> QPalette:
-    """Windowsがダークモードでも、明るい配色・濃い文字で表示する。"""
-    p = QPalette()
-    c = {
-        QPalette.Window: "#F3F4F6", QPalette.WindowText: "#1A1A1A",
-        QPalette.Base: "#FFFFFF", QPalette.AlternateBase: "#F7F9FC",
-        QPalette.Text: "#1A1A1A", QPalette.Button: "#EEF0F3", QPalette.ButtonText: "#1A1A1A",
-        QPalette.ToolTipBase: "#FFFFE8", QPalette.ToolTipText: "#1A1A1A",
-        QPalette.Highlight: "#2F6FB0", QPalette.HighlightedText: "#FFFFFF",
-        QPalette.PlaceholderText: "#8A8F98", QPalette.Link: "#0563C1",
-        QPalette.BrightText: "#FFFFFF", QPalette.Light: "#FFFFFF", QPalette.Midlight: "#E5E7EB",
-        QPalette.Mid: "#C7CBD1", QPalette.Dark: "#9CA3AF", QPalette.Shadow: "#6B7280",
-    }
-    for role, col in c.items():
-        p.setColor(role, QColor(col))
-    for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
-        p.setColor(QPalette.Disabled, role, QColor("#9CA3AF"))
-    return p
-
-
-STYLE = """
-QTreeView { font-size: 11pt; }
-QHeaderView::section { background: #E9EDF2; color: #1A1A1A; padding: 5px;
-                       border: none; border-right: 1px solid #D1D5DB;
-                       border-bottom: 1px solid #C7CBD1; font-weight: bold; }
-QGroupBox { font-weight: bold; }
-"""
 
 
 def _excepthook(kind, value, tb):
@@ -61,8 +34,6 @@ def main():
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Glass50436.KiItems.dev")
     app.setWindowIcon(app_icon())
-    app.setPalette(light_palette())
-    app.setStyleSheet(STYLE)
     if sys.platform == "win32":
         app.setFont(QFont("Yu Gothic UI", 10))
 
@@ -72,6 +43,7 @@ def main():
     if getattr(sys, "frozen", False):
         mark_running()  # 起動中に、インストーラーが入れ替えないように
         clean_temp()
+    theme.set_mode(Settings.load().theme)
     w = MainWindow()
     w.show()
     # python main.py 回路図.pdf / 部品リスト.kiitems
@@ -96,6 +68,8 @@ def _self_test(app) -> int:
         from bomapp.gui.help_dialog import HelpDialog  # noqa: F401
         from bomapp.gui.pdf_preview import PdfPreviewWindow  # noqa: F401  (QtPdf が入っているか)
         from bomapp.core import export, pdf_extract  # noqa: F401
+        theme.set_mode(theme.DARK)
+        theme.set_mode(theme.SYSTEM)
         import openpyxl  # noqa: F401
         from PySide6.QtPdf import QPdfDocument  # noqa: F401
         w = MainWindow()

@@ -1,8 +1,8 @@
-"""部品データベース: 「この部品はどこで何を買うか」を登録しておく一覧(ファイル)。
+"""部品ライブラリ: 「この部品はどこで何を買うか」を登録しておく一覧(ファイル)。
 
 登録も呼び出しも手動(ユーザーの要望):
-- 右の詳細パネルの「この部品をデータベースに登録する」で、選んだ部品の情報(リファレンス以外)を登録する。
-- 「データベースから部品を登録する」で、登録した部品を選んで、その情報を選んだ部品に入れる。
+- 右の詳細パネルの「この部品をライブラリに登録する」で、選んだ部品の情報(リファレンス以外)を登録する。
+- 「ライブラリから部品情報を入力」で、登録した部品を選んで、その情報を選んだ部品に入れる。
 同じ種類(値とフットプリントが同じ)の部品を何回登録しても、別々の登録として残る。
 
 形式は人が読めるJSON。団体で1つのファイルを共有したり、スマホアプリから読み込んだりできる。
@@ -34,7 +34,7 @@ from pathlib import Path
 
 from .grouping import CATEGORY_LABELS, category_from_footprint, line_category, size_from_footprint
 from .appdirs import config_dir, is_cloud_path
-from .models import BomLine, OrderInfo
+from .models import BomLine, NAME_FIELDS, ORDER_FIELDS, OrderInfo, SIZE_THT
 
 SCHEMA = "kicad-bom-partsdb/2"
 OLD_SCHEMA = "kicad-bom-partsdb/1"
@@ -43,7 +43,7 @@ _MANUAL_MARK = "|手動:"  # 以前の版で、手で追加した部品のキー
 
 @dataclass
 class DbEntry:
-    """部品データベースの登録1件(リファレンス以外の、部品の情報と発注情報)。"""
+    """部品ライブラリの登録1件(リファレンス以外の、部品の情報と発注情報)。"""
     value: str
     footprint: str = ""
     size: str = ""            # フットプリントから読んだサイズ(手で追加した部品は入力したサイズ)
@@ -127,7 +127,7 @@ class DbEntry:
         # 以前の版はチップ部品のサイズをインチ表記(0805)で登録していたので、
         # フットプリントから読めるものは、いまの表記(ミリ表記 2012)に読み直す
         fp_size = size_from_footprint(e.footprint)
-        if fp_size:
+        if fp_size and not (fp_size == SIZE_THT and e.size):  # 1.7.0 までに手で入れたサイズは残す
             e.size = fp_size
         if d.get("id"):
             e.id = str(d["id"])
@@ -140,7 +140,7 @@ USER_SCHEMA = "kiitems-partsdb-user/1"  # 共有の形の、各メンバーの�
 
 
 class PartsDB:
-    """部品データベース。
+    """部品ライブラリ。
 
     ふつうは1つのファイル(path)に全部を書く。
     path が Google ドライブの同期フォルダの中で、user_id が分かるときは**共有の形**にする
@@ -219,7 +219,7 @@ class PartsDB:
 
     def save(self) -> None:
         if not self.configured:
-            raise ValueError("部品データベースの場所が決まっていません(設定 → 部品データベースの場所を設定)。")
+            raise ValueError("部品ライブラリの場所が決まっていません(ツールバーの「部品ライブラリ」で決められます)。")
         if self.shared:  # 自分のファイルにだけ書く(もとの部品DB・ほかの人のファイルは書かない)
             data = {"schema": USER_SCHEMA, "entries": [e.to_dict() for e in self._mine],
                     "removed": sorted(self._removed)}
@@ -270,12 +270,29 @@ class PartsDB:
                       key=lambda e: e.registered, reverse=True)
 
     def sorted_for(self, key: str) -> list[DbEntry]:
-        """「データベースから部品を登録する」で出す順: 同じ種類を上に(新しい順)、ほかは値の順。"""
+        """「ライブラリから部品情報を入力」で出す順: 同じ種類を上に(新しい順)、ほかは値の順。"""
         same = self.same_kind(key)
         ids = {e.id for e in same}
         others = sorted((e for e in self.entries if e.id not in ids),
                         key=lambda e: (e.value.lower(), e.footprint, e.registered))
         return same + others
+
+    def candidates(self, line: BomLine) -> list[DbEntry]:
+        """「一括で反映」で、この部品に入れる登録の候補。新しい順。
+
+        値とフットプリントが同じもの。フットプリントがない(手で追加した)部品は、サイズも同じもの。
+        入れる内容がまったく同じ登録は、選ぶ意味がないので新しいほうだけ。発注の内容が空の登録は出さない。
+        """
+        footprint = "" if line.manual else line.footprint
+        out, seen = [], set()
+        for e in self.same_kind(f"{line.value}|{footprint}"):
+            if not footprint and e.size != line.size:
+                continue
+            content = tuple(getattr(e.order, f) for f in ORDER_FIELDS + NAME_FIELDS)
+            if has_order(e.order) and content not in seen:
+                seen.add(content)
+                out.append(e)
+        return out
 
     def by_kind(self, entries: list[DbEntry]) -> list[tuple[str, list[DbEntry]]]:
         """種類ごとに分ける(部品の一覧の見出しと同じ順。中の順はそのまま)。登録のない種類は出さない。"""
@@ -286,6 +303,21 @@ class PartsDB:
         """同じ種類の、いちばん新しい登録の発注情報(なければ None)。"""
         same = self.same_kind(key)
         return same[0].order if same else None
+
+
+def has_order(o: OrderInfo) -> bool:
+    """発注先・販売コード・単価・URL・商品名・メモの、どれかが入っているか。"""
+    return any(getattr(o, f) not in ("", None) for f in ORDER_FIELDS)
+
+
+def filled_from(before: OrderInfo, entry: DbEntry) -> dict:
+    """before に登録の内容を入れたもの(「一括で反映」)。必要数・在庫はそのまま。
+    名前とサイズは、部品リストで書き換えていないときだけ入れる(手で書き換えたものは消さない)。"""
+    after = before.to_dict()
+    after.update({f: getattr(entry.order, f) for f in ORDER_FIELDS})
+    after.update({f: v for f in NAME_FIELDS
+                  if not getattr(before, f) and (v := getattr(entry.order, f))})
+    return after
 
 
 def _entries(items) -> list[DbEntry]:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit, QVBoxLayout
+from .theme import set_style
 
 # 説明の文はユーザーの指定
 GUIDE = ("選択中の部品のURLを入力してください。\n"
@@ -26,7 +27,7 @@ class UrlInputDialog(QDialog):
         lay.addWidget(guide)
         target = QLabel(f"選択中の部品: {part}")
         target.setWordWrap(True)
-        target.setStyleSheet("color: #555;")
+        set_style(target, "color: @hint;")
         lay.addWidget(target)
         self.ed_url = QLineEdit(url)
         self.ed_url.setPlaceholderText("https://")

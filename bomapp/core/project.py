@@ -4,7 +4,7 @@
 このファイルがあれば、PDFがなくても同じ部品リストを開ける。中身は人が読めるJSON。
 
 {
-  "schema": "kicad-bom-project/8",
+  "schema": "kicad-bom-project/9",                    # 部品数を変えた追加部品がなければ /8
   "saved": "2026-11-30T18:30:00",
   "readme": ["これは KiItems ..."],                   # AI 向けの読み方(core/overview.py。読み込まない)
   "overview": {"部品": [{"名前": "1k", ...}]},        # 部品と発注情報をまとめた一覧(同じく読み込まない)
@@ -14,7 +14,8 @@
                 "page": 1, "fields": {...}}]}         # 取り付け穴も含む。リファレンスは基板名なし
   ],
   "source_pdf": "H:\\...\\main基板回路図PDF.pdf",   # 1枚目の回路図PDF(参考)
-  "manual": [{"ref": "追加1", "name": "ピンヘッダ", "size": "2.54mm", "category": "コネクタ"}],
+  "manual": [{"ref": "追加1", "name": "ピンヘッダ", "size": "2.54mm", "category": "コネクタ",
+              "count": 3}],                           # 部品数。1個なら書かない
   "hidden": ["J1"],
   "rows": {                                           # 行(リファレンス)ごとの発注情報
     "R1": {"name": "", "size": "", "supplier": "akizuki", "part_no": "R-25102",
@@ -39,6 +40,8 @@
 /6 → /7: "rows" に在庫の数("stock"。手で入力する数、null は未入力)を入れる。
 /7 → /8: "rows" に商品名("product_name")を入れる(1.4.0)。1.3.0 までの版は、読むと商品名を落として保存して
          しまうので、番号を上げて開けないようにした(更新の案内が出る)。
+/8 → /9: "manual" に部品数("count")を入れる(1.8.0)。1.7.0 までの版は、読むと部品数を落としてしまうので、
+         1個でないものがあるときだけ /9 にする。なければ /8 のままで、1.4.0〜1.7.0 でも開ける。
 "readme" と "overview"(1.2.0)は、ほかの項目から作った写しで、読み込まない。これを足したときは番号を上げていない。
 
 回路図PDFが2枚以上あるときは、すべての部品のリファレンスを「基板名:R1」の形にする
@@ -54,7 +57,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass, field, asdict, fields as dc_fields
+from dataclasses import dataclass, field, fields as dc_fields, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -67,10 +70,11 @@ from .overview import README, build_overview
 from .partsdb import PartsDB
 from .pdf_extract import extract_parts_from_pdf, is_bom_target
 
-SCHEMA = "kicad-bom-project/8"
+SCHEMA = "kicad-bom-project/9"
+SCHEMA_NO_COUNT = "kicad-bom-project/8"  # 追加した部品の部品数が、どれも1個のとき
 READABLE_SCHEMAS = ("kicad-bom-project/1", "kicad-bom-project/2", "kicad-bom-project/3",
                     "kicad-bom-project/4", "kicad-bom-project/5", "kicad-bom-project/6",
-                    "kicad-bom-project/7", SCHEMA)
+                    "kicad-bom-project/7", SCHEMA_NO_COUNT, SCHEMA)
 EXTENSION = ".kiitems"  # 1.1.0 で .kbom から変えた(ユーザーの要望。.kbom は開けない)
 NEW_LIST_NAME = "新しい部品リスト"  # PDFから作っていない部品リストの名前(題名・保存の既定の名前)
 ROW_FIELDS = tuple(f.name for f in dc_fields(OrderInfo))  # 行ごとに持つ項目
@@ -335,6 +339,11 @@ class BomDocument:
                 data = json.load(f)
         except (json.JSONDecodeError, UnicodeDecodeError) as ex:
             raise NotProjectFileError(f"部品リストのファイルとして読めませんでした。\n{ex}") from ex
+        return cls.from_dict(data, str(path))
+
+    @classmethod
+    def from_dict(cls, data: dict, path: str = "") -> "BomDocument":
+        """ファイルの中身から作る(テンプレートの中身も同じ形)。"""
         schema = str(data.get("schema", "")) if isinstance(data, dict) else ""
         if not schema.startswith("kicad-bom-project/"):
             raise NotProjectFileError("このファイルは KiItems の部品リストではありません。")
@@ -353,41 +362,18 @@ class BomDocument:
                                  read_parts(s.get("parts")))
                        for s in data["sources"] if isinstance(s, dict)]
         parts = read_parts(data.get("parts"))
-        manual = [ManualPart(**{k: d.get(k, "") for k in ("ref", "name", "size", "category")})
+        manual = [ManualPart.from_dict(d)
                   for d in data.get("manual", []) if d.get("ref") and d.get("name")]
         orders = {k: OrderInfo.from_dict(v) for k, v in data.get("orders", {}).items()}
         rows = {str(ref): {f: v[f] for f in ROW_FIELDS if f in v}
                 for ref, v in data.get("rows", {}).items() if isinstance(v, dict)}
         return cls(parts=parts, manual=manual, hidden=[str(r) for r in data.get("hidden", [])],
                    orders=orders, rows={r: v for r, v in rows.items() if v},
-                   source_pdf=data.get("source_pdf", ""), path=str(path), sources=sources)
+                   source_pdf=data.get("source_pdf", ""), path=path, sources=sources)
 
     def save(self, path: str | Path, db: PartsDB | None, exclude_mounting_holes: bool = True) -> None:
-        """ファイルに保存する。すべての行の発注情報を "rows" に書く。
-        exclude_mounting_holes は、AI 向けの一覧("overview")だけに使う(もとのデータには全部入れる)。
-
-        空の行も書く。書いておかないと、次に開いたとき、同じ種類のパーツの発注情報
-        (部品DB)が勝手に入ってしまうため。
-        """
-        rows_out: dict[str, dict] = {}
-        for line in self.all_lines():
-            for ref in line.references:
-                rows_out[ref] = self.row_order(ref, line.key, db).to_dict()
-        data = {
-            "schema": SCHEMA,
-            "saved": datetime.now().isoformat(timespec="seconds"),
-            "readme": README,
-            "overview": build_overview(self.build_lines(exclude_mounting_holes, db)[0],
-                                       [s.name for s in self.sources]),
-            "sources": [{"name": s.name, "pdf": s.pdf,
-                         "parts": [{"reference": p.reference, "value": p.value,
-                                    "footprint": p.footprint, "page": p.page, "fields": p.fields}
-                                   for p in s.parts]} for s in self.sources],
-            "source_pdf": self.source_pdf,
-            "manual": [asdict(m) for m in self.manual],
-            "hidden": list(self.hidden),
-            "rows": {r: rows_out[r] for r in sorted(rows_out, key=_natural)},
-        }
+        """ファイルに保存する。中身は to_dict。"""
+        data = self.to_dict(db, exclude_mounting_holes)
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         # 書き込み途中で落ちてもファイルが壊れないよう、一時ファイル経由で置き換える
@@ -401,7 +387,34 @@ class BomDocument:
             raise
         self.path = str(path)
         # 書いた内容がこのファイルの行ごとの発注情報になる
-        self.rows = {r: dict(v) for r, v in rows_out.items()}
+        self.rows = {r: dict(v) for r, v in data["rows"].items()}
+
+    def to_dict(self, db: PartsDB | None, exclude_mounting_holes: bool = True) -> dict:
+        """ファイルに書く中身。すべての行の発注情報を "rows" に入れる。
+        exclude_mounting_holes は、AI 向けの一覧("overview")だけに使う(もとのデータには全部入れる)。
+
+        空の行も書く。書いておかないと、次に開いたとき、同じ種類のパーツの発注情報
+        (部品DB)が勝手に入ってしまうため。
+        """
+        rows_out: dict[str, dict] = {}
+        for line in self.all_lines():
+            for ref in line.references:
+                rows_out[ref] = self.row_order(ref, line.key, db).to_dict()
+        return {
+            "schema": SCHEMA if any(m.count != 1 for m in self.manual) else SCHEMA_NO_COUNT,
+            "saved": datetime.now().isoformat(timespec="seconds"),
+            "readme": README,
+            "overview": build_overview(self.build_lines(exclude_mounting_holes, db)[0],
+                                       [s.name for s in self.sources]),
+            "sources": [{"name": s.name, "pdf": s.pdf,
+                         "parts": [{"reference": p.reference, "value": p.value,
+                                    "footprint": p.footprint, "page": p.page, "fields": p.fields}
+                                   for p in s.parts]} for s in self.sources],
+            "source_pdf": self.source_pdf,
+            "manual": [m.to_dict() for m in self.manual],
+            "hidden": list(self.hidden),
+            "rows": {r: rows_out[r] for r in sorted(rows_out, key=_natural)},
+        }
 
     # ---- 名前 ----
     @property
@@ -500,6 +513,13 @@ class BomDocument:
                           name.strip(), size.strip(), category)
         self.manual.append(part)
         return part
+
+    def set_manual_count(self, ref: str, count: int) -> None:
+        """手で追加した部品の部品数を変える。"""
+        self.manual = [replace(p, count=count) if p.ref == ref else p for p in self.manual]
+
+    def manual_count(self, ref: str) -> int | None:
+        return next((p.count for p in self.manual if p.ref == ref), None)
 
     def remove_manual(self, ref: str) -> ManualPart | None:
         for i, p in enumerate(self.manual):

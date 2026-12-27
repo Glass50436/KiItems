@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal, QRectF, QTimer, QItemSelectionModel
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QPalette
+from PySide6.QtCore import Qt, Signal, QPoint, QRect, QRectF, QTimer, QItemSelectionModel
+from PySide6.QtGui import QFont, QFontMetrics, QGuiApplication, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QStyledItemDelegate, QComboBox, QAbstractItemView,
     QHeaderView, QStyle, QStyleOptionViewItem, QInputDialog, QMenu, QAbstractItemDelegate, QApplication, QLabel,
@@ -20,6 +20,7 @@ from ..core.suppliers import (
     SEARCH_SUPPLIERS, supplier_choices, supplier_name, supplier_id_from_name,
 )
 from .icons import action_icon
+from .theme import brush, qcolor
 
 # 単価の列は半角数字5桁分の幅なので、見出しは「単価」(「単価(円)」は入らない。単位は見出しの説明に出す)
 # 部品数: 同じ種類の部品の数(数えるだけ、編集できない)。在庫・必要数: 手で入力する数
@@ -31,19 +32,6 @@ EDITABLE = {COL_NAME, COL_SIZE, COL_STOCK, COL_NEED, COL_SUPPLIER, COL_PARTNO, C
             COL_PRODUCT, COL_NOTE}
 SID_ROLE = Qt.UserRole + 1  # 発注先IDを入れておく場所
 
-# 配色(ダークモードでも読めるよう、文字色も必ず指定する)
-TEXT = QBrush(QColor("#1A1A1A"))
-TEXT_SUB = QBrush(QColor("#6B7280"))
-BG_ROW = QBrush(QColor("#FFFFFF"))
-BG_UNSET = QBrush(QColor("#FFF4CC"))
-BG_CAT = QBrush(QColor("#DCE6F2"))
-TEXT_CAT = QBrush(QColor("#1F3A5F"))
-# 選択中の行は薄い青、その中でクリックしたマスだけ濃い青にする
-SEL_ROW = QColor("#CFE2F7")
-SEL_ROW_TEXT = QColor("#1A1A1A")
-SEL_CELL = QColor("#2F6FB0")
-SEL_CELL_TEXT = QColor("#FFFFFF")
-SEPARATOR = QColor("#E3E6EA")
 
 NEW_SUPPLIER = "\x00new"        # プルダウンの「その他(名前を入力)…」
 OPEN_SETTINGS = "\x00settings"  # プルダウンの「発注先の一覧の設定を開く…」
@@ -51,14 +39,11 @@ CAT_ROLE = Qt.UserRole + 2      # 見出し行・「+ 部品を追加」行に�
 ADD_ROLE = Qt.UserRole + 3      # 「+ 部品を追加」行の印
 REFS_ROLE = Qt.UserRole + 5     # その行のパーツのリファレンス(まとめて表示では複数)
 PARTNO_SUPPLIER = "akizuki"     # 販売コードを入力・表示する発注先(秋月電子)。ほかは「-」
-TEXT_ADD = QBrush(QColor("#2F6FB0"))
-TEXT_NO_STOCK = QColor("#C62828")  # 「在庫なし」として登録した部品の文字(赤)
 STOCK_ROLE = Qt.UserRole + 6       # 「在庫なし」の行の印(選択中も赤字にするため)
 # マスのハイライト(ユーザーの要望): 在庫が部品数より少ない → 在庫のマスを赤、
-# 必要数に0以外の数 → 必要数のマスを緑。選択中の行でも見えるよう、色を HL_ROLE にも入れておく
-BG_STOCK_SHORT = QColor("#F8C4C4")
-BG_NEED_SET = QColor("#C8EBC9")
+# 必要数に0以外の数 → 必要数のマスを緑。選択中の行でも見えるよう、色の名前(theme.py)を HL_ROLE にも入れておく
 HL_ROLE = Qt.UserRole + 7
+COUNT_ROLE = Qt.UserRole + 8       # 部品数を変えられる行(手で追加した部品)の印
 # まとめて表示・回路図PDFが2枚以上のときのリファレンス列の幅: この文字がちょうど入る幅
 # (ユーザーが画面で指定した幅から、そのとき見えていた行の文字で決めた)
 REF_WIDTH_SAMPLE = "main:U5 / sub:U3"
@@ -66,11 +51,17 @@ REF_WIDTH_SAMPLE = "main:U5 / sub:U3"
 WIDTH_KEYS = {COL_REF: "ref", COL_NAME: "name", COL_SIZE: "size", COL_COUNT: "count", COL_STOCK: "stock",
               COL_NEED: "need", COL_SUPPLIER: "supplier", COL_PARTNO: "part_no", COL_PRICE: "price",
               COL_URL: "url", COL_PRODUCT: "product_name", COL_NOTE: "note"}
-# 表の拡大・縮小(%)。100% の文字の大きさは main.py の STYLE の QTreeView と同じにする
+# 表の拡大・縮小(%)。100% の文字の大きさは theme.py の APP_STYLE の QTreeView と同じにする
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 50, 200, 10
 BASE_FONT_PT = 11
 MIN_COL_WIDTH = 24    # これより狭くしない(列が消えたように見えないように)
 MAX_FIT_WIDTH = 800   # 境目のダブルクリックで中身に合わせるときの、いちばん広い幅
+
+
+def can_edit(index) -> bool:
+    """入力できるマスか。「部品数」は、手で追加した部品だけ(ユーザーの要望)。"""
+    col = index.column()
+    return col in EDITABLE or (col == COL_COUNT and bool(index.siblingAtColumn(0).data(COUNT_ROLE)))
 
 
 class BomDelegate(QStyledItemDelegate):
@@ -90,10 +81,10 @@ class BomDelegate(QStyledItemDelegate):
             is_cell = view is not None and index == view.currentIndex()
             hl = index.data(HL_ROLE)  # 赤・緑のハイライトは、選択中の行でも残す(クリックしたマスは濃い青)
             opt.palette.setColor(QPalette.Highlight,
-                                 SEL_CELL if is_cell else (QColor(hl) if hl else SEL_ROW))
-            row_text = TEXT_NO_STOCK if index.siblingAtColumn(0).data(STOCK_ROLE) else SEL_ROW_TEXT
+                                 qcolor("sel_cell" if is_cell else hl or "sel_row"))
+            row_text = "no_stock" if index.siblingAtColumn(0).data(STOCK_ROLE) else "text"
             opt.palette.setColor(QPalette.HighlightedText,
-                                 SEL_CELL_TEXT if is_cell else row_text)
+                                 qcolor("on_highlight" if is_cell else row_text))
         opt.state &= ~QStyle.State_HasFocus  # 点線の枠は出さない
         # 背景・選択の青は区切り線の上までにする(区切り線の下に青がはみ出さないように)
         opt.rect = option.rect.adjusted(0, 0, 0, -1)
@@ -101,10 +92,10 @@ class BomDelegate(QStyledItemDelegate):
         # 行の区切り線。画面の拡大率(125%・150% など)でも行の最後の1段をすき間なく埋めるよう、
         # 線ではなく塗りつぶしで描く
         r = option.rect
-        painter.fillRect(QRectF(r.left(), r.bottom(), r.width(), 1), SEPARATOR)
+        painter.fillRect(QRectF(r.left(), r.bottom(), r.width(), 1), qcolor("separator"))
 
     def createEditor(self, parent, option, index):
-        if (not index.parent().isValid() or index.column() not in EDITABLE
+        if (not index.parent().isValid() or not can_edit(index)
                 or index.siblingAtColumn(0).data(ADD_ROLE)):
             return None  # 見出し行・「+ 部品を追加」行・編集不可の列
         if (index.column() == COL_PARTNO
@@ -169,14 +160,15 @@ def out_of_stock_label(registered: bool, count: int = 1) -> str:
 class BomTree(QTreeWidget):
     # 発注情報の編集: リファレンス → (編集前, 編集後)。一覧で表示なら1つ、まとめて表示なら行のパーツ全部
     rowsEdited = Signal(dict)
+    countEdited = Signal(list, int)      # 手で追加した部品の部品数(その行のリファレンス, 行の部品数)
     applySameRequested = Signal(str)     # 「同じ種類のパーツにまとめて反映する」(リファレンス)
     editRejected = Signal(str)          # 入力ミスのメッセージ
     supplierSettingsRequested = Signal()  # 「発注先の一覧の設定を開く…」が選ばれた
     addPartRequested = Signal(str)        # 「+ 部品を追加」が押された(分類の見出し)
     deletePartRequested = Signal(str)     # 手で追加した部品の削除(リファレンス)
     hidePartRequested = Signal(list)      # 回路図の部品を非表示にする(リファレンスのリスト)
-    registerToDbRequested = Signal()      # 「この部品をデータベースに登録する」(選んでいる行)
-    fillFromDbRequested = Signal()        # 「データベースから部品を登録する」(選んでいる行)
+    registerToDbRequested = Signal()      # 「この部品をライブラリに登録する」(選んでいる行)
+    fillFromDbRequested = Signal()        # 「ライブラリから部品情報を入力」(選んでいる行)
     outOfStockRequested = Signal()        # 「この部品を在庫なしとして登録する / 外す」(選んでいる行)
     akizukiFetchRequested = Signal()      # 「URLから再度商品の情報を読み込む」(秋月電子・DigiKey。選んでいる行)
     searchRequested = Signal(str)         # 「○○で検索」(発注先ID。選んでいる行。右のパネルのボタンと同じ)
@@ -184,6 +176,7 @@ class BomTree(QTreeWidget):
     openUrlRequested = Signal()           # 「登録したURLを開く」(選んでいる行)
     sameKindListRequested = Signal(str)   # 「同じ種類のパーツの一覧を表示」(まとめて表示、リファレンス)
     zoomChanged = Signal(int)             # 表の拡大・縮小(%)
+    renameBoardRequested = Signal(int)    # 基板の列の見出しの右クリック →「名前を変更」(何枚目の回路図PDFか)
     columnWidthsChanged = Signal()        # 列の幅を自分で変えた・元に戻した(column_widths を保存する)
 
     def __init__(self, parent=None):
@@ -202,6 +195,9 @@ class BomTree(QTreeWidget):
         # 部品数の左に基板ごとの部品数の列を出す(ユーザーの要望)。メインウィンドウが入れる
         self.boards: list[str] = []
         self._rebuild_pending = False
+        self._tail = 0  # 一覧の下に足している余白(行の数)。折りたたんだ見出しをその場に留めるため
+        self._view_key = None              # 前に作った一覧の絞り込みなど(変わったら余白をなくす)
+        self._click_pos: QPoint | None = None  # 最後に押した場所(「+ 部品を追加」の文字の上か)
         # 自分で変えた列の幅(_width_key → px)。ない列は最初の幅。メインウィンドウが設定のものを入れる
         self.column_widths: dict[str, int] = {}
         self._sizing = True  # プログラムが幅を決めているあいだは True(ドラッグと区別する)
@@ -225,7 +221,8 @@ class BomTree(QTreeWidget):
         head_item = self.headerItem()
         head_item.setToolTip(COL_PRICE, "単価(円)")
         head_item.setToolTip(COL_COUNT, "回路図にある、同じ種類(値とフットプリントが同じ)の部品の数"
-                                        "(「まとめて表示」では、その行の部品の数)。編集はできません")
+                                        "(「まとめて表示」では、その行の部品の数)。"
+                                        "「+ 部品を追加」で足した部品だけ、ダブルクリックで変えられます")
         head_item.setToolTip(COL_STOCK, "在庫の数。ダブルクリックで入力します(空なら未入力)。"
                                         "部品数より少ないと赤くなります")
         head_item.setToolTip(COL_NEED, "必要な数。ダブルクリックで入力します(空なら未入力)。"
@@ -262,6 +259,8 @@ class BomTree(QTreeWidget):
         h.customContextMenuRequested.connect(self._header_menu)
         self._apply_widths()
         self.itemChanged.connect(self._on_item_changed)
+        self.verticalScrollBar().valueChanged.connect(self._trim_tail)
+        self.viewport().setMouseTracking(True)  # 「+ 部品を追加」の文字の上で、カーソルを指の形にする
 
     def _fit_columns(self):
         """最初の幅。リファレンス列は見出しの文字「リファレンス」の幅に合わせ、
@@ -453,12 +452,16 @@ class BomTree(QTreeWidget):
         self.columnWidthsChanged.emit()
 
     def _header_menu(self, pos):
-        """見出しの右クリック: 列の幅。"""
+        """見出しの右クリック: 列の幅と、基板の列なら基板名の変更。"""
         h = self.header()
         col = h.logicalIndexAt(pos)
         menu = QMenu(self)
         if col >= 0 and not self._is_gone(col):
             name = self.headerItem().text(col)
+            if col >= len(COLUMNS):  # 基板の列(ユーザーの要望)
+                menu.addAction(f"「{name}」の名前を変更…",
+                               lambda: self.renameBoardRequested.emit(col - len(COLUMNS)))
+                menu.addSeparator()
             menu.addAction(f"「{name}」の幅を中身に合わせる", lambda: self.resizeColumnToContents(col))
             act = menu.addAction(f"「{name}」の幅を元に戻す", lambda: self.reset_column_widths(col))
             act.setEnabled(self._width_key(col) in self.column_widths)
@@ -499,6 +502,12 @@ class BomTree(QTreeWidget):
     def _run_scheduled_rebuild(self):
         self._rebuild_pending = False
         self.rebuild()
+
+    def expand_categories(self):
+        """折りたたんだ分類を、全部開く(表示の初期化)。"""
+        if self.collapsed:
+            self.collapsed.clear()
+            self.rebuild()
 
     def set_grouped(self, grouped: bool):
         """「一覧で表示」(False: 1部品1行)と「まとめて表示」(True: 同じ種類を1行)を切り替える。"""
@@ -587,6 +596,7 @@ class BomTree(QTreeWidget):
         if self._is_gone(current_col) or current_col >= self.columnCount():
             current_col = COL_NAME
         scroll = (self.verticalScrollBar().value(), self.horizontalScrollBar().value())
+        tail, rows_before = self._tail, self._row_count()
         self._updating = True
         self.clear()
         bold = QFont(self.font())
@@ -600,11 +610,11 @@ class BomTree(QTreeWidget):
             top.setFlags(Qt.ItemIsEnabled)
             top.setData(0, CAT_ROLE, cat)
             # 個数(見出しの文字)。基板で絞り込んでいれば、その基板の部品だけを数える
-            top.setData(0, Qt.UserRole + 4, sum(1 for refs, _ in rows for r in refs if self._in_board(r)))
+            top.setData(0, Qt.UserRole + 4, sum(l.count_of(r for r in refs if self._in_board(r)) for refs, l in rows))
             top.setToolTip(0, "クリックで折りたたみ・展開")
             for c in range(self.columnCount()):
-                top.setBackground(c, BG_CAT)
-                top.setForeground(c, TEXT_CAT)
+                top.setBackground(c, brush("cat"))
+                top.setForeground(c, brush("cat_text"))
                 top.setFont(c, bold)
             self.addTopLevelItem(top)
             top.setFirstColumnSpanned(True)
@@ -624,8 +634,8 @@ class BomTree(QTreeWidget):
             add.setData(0, CAT_ROLE, cat)
             add.setToolTip(0, f"「{cat}」に、回路図にない部品を手で追加します")
             for c in range(self.columnCount()):
-                add.setBackground(c, BG_ROW)
-                add.setForeground(c, TEXT_ADD)
+                add.setBackground(c, brush("row"))
+                add.setForeground(c, brush("add"))
             top.addChild(add)
             add.setFirstColumnSpanned(True)
             expanded = cat not in self.collapsed
@@ -641,6 +651,13 @@ class BomTree(QTreeWidget):
         for c in (COL_COUNT, COL_STOCK, COL_NEED):
             self.setColumnHidden(c, not self.grouped)
         self._apply_widths()
+        # 折りたたみで足した余白は、同じ一覧を作り直しただけ(編集など)なら残す(編集した行が動かないように)
+        key = (self.supplier_filter, self.board_filter, self.text_filter, self.grouped, tuple(self.boards))
+        if tail and key == self._view_key and abs(self._row_count() - rows_before) <= 3:
+            self.executeDelayedItemsLayout()
+            natural = self.verticalScrollBar().maximum() - self._tail
+            self._set_scroll_range(natural, min(tail, scroll[0] - natural), scroll[0])
+        self._view_key = key
         self._restore_scroll(scroll)  # 幅が決まってから戻す(横の位置のため)
 
     def _restore_scroll(self, scroll: tuple[int, int]):
@@ -662,6 +679,89 @@ class BomTree(QTreeWidget):
                 hbar.setValue(h)
         QTimer.singleShot(0, again)
 
+    # ---- 折りたたんだ見出しを、押した場所に留める(ユーザーの要望) ----
+    # 下のほうの分類を折りたたむと、一覧が短くなって全体が下へずれる。足りない分だけ下に余白を足して、
+    # スクロールの位置(縦は行の数)を変えない。上へスクロールすると、余白はその分だけなくなる
+    def _row_count(self) -> int:
+        tops = [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        return sum(1 + (t.childCount() if t.isExpanded() else 0) for t in tops)
+
+    def _set_scroll_range(self, natural: int, tail: int, value: int):
+        """縦のスクロールの範囲を natural + tail にして、位置を value にする。"""
+        bar = self.verticalScrollBar()
+        before = (bar.maximum(), bar.value())
+        self._tail = max(0, tail)
+        blocked = bar.blockSignals(True)
+        bar.setMaximum(natural + self._tail)
+        bar.setValue(value)
+        bar.blockSignals(blocked)
+        self._emit_scroll(before)
+
+    def _emit_scroll(self, before: tuple[int, int]):
+        bar = self.verticalScrollBar()
+        if bar.maximum() != before[0]:
+            bar.rangeChanged.emit(bar.minimum(), bar.maximum())
+        if bar.value() != before[1]:
+            bar.valueChanged.emit(bar.value())
+
+    def updateGeometries(self):
+        if not getattr(self, "_tail", 0):
+            super().updateGeometries()
+            return
+        # Qt は範囲を行の数だけで決め直すので、余白の分を足し直す。途中の値は知らせない
+        # (スクロールバーが消えたり出たりして、計算が繰り返されないように)
+        bar = self.verticalScrollBar()
+        before = (bar.maximum(), bar.value())
+        blocked = bar.blockSignals(True)
+        super().updateGeometries()
+        natural = bar.maximum()
+        self._tail = max(0, min(self._tail, before[1] - natural))
+        bar.setMaximum(natural + self._tail)
+        bar.setValue(before[1])
+        bar.blockSignals(blocked)
+        self._emit_scroll(before)
+
+    def _trim_tail(self, value: int):
+        """上へスクロールしたら、見えなくなった分の余白をなくす。"""
+        if self._tail:
+            bar = self.verticalScrollBar()
+            natural = bar.maximum() - self._tail
+            self._tail = max(0, value - natural)
+            bar.setMaximum(natural + self._tail)
+
+    # ---- 「+ 部品を追加」は、文字の上だけで反応する(ユーザーの要望) ----
+    def _on_add_text(self, pos: QPoint | None) -> bool:
+        item = self.itemAt(pos) if pos is not None else None
+        if item is None or not item.data(0, ADD_ROLE):
+            return False
+        r = self.visualItemRect(item)
+        width = QFontMetrics(self.font()).horizontalAdvance(item.text(0))
+        return QRect(r.left(), r.top(), width + self.scaled(12), r.height()).contains(pos)
+
+    def mousePressEvent(self, e):
+        self._click_pos = e.position().toPoint()
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        item = self.itemAt(e.position().toPoint())
+        if item is not None and item.parent() is None:
+            # 分類の見出しをすばやく続けて押すと、2回目はダブルクリックになって itemClicked が出ない。
+            # ふつうのクリックとして扱い、押すたびに開閉する(ユーザーの指摘)
+            self.mousePressEvent(e)
+            return
+        super().mouseDoubleClickEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._click_pos = e.position().toPoint()
+        super().mouseReleaseEvent(e)
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        if self._on_add_text(e.position().toPoint()):
+            self.viewport().setCursor(Qt.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
     # ---- 折りたたみ・部品の追加と削除 ----
     def _set_header_text(self, top: QTreeWidgetItem, expanded: bool):
         mark = "▼" if expanded else "▶"
@@ -675,11 +775,13 @@ class BomTree(QTreeWidget):
                 self.collapsed.discard(cat)
             else:
                 self.collapsed.add(cat)
+                self._tail += item.childCount()  # 足りない分だけ残る(updateGeometries)
             item.setExpanded(expanded)
+            self.executeDelayedItemsLayout()
             self._updating = True
             self._set_header_text(item, expanded)
             self._updating = False
-        elif item.data(0, ADD_ROLE):
+        elif item.data(0, ADD_ROLE) and self._on_add_text(self._click_pos):
             self.addPartRequested.emit(item.data(0, CAT_ROLE))
 
     def _context_menu(self, pos):
@@ -720,10 +822,10 @@ class BomTree(QTreeWidget):
             act_same.setToolTip("同じ種類(値とフットプリントが同じ)のパーツがほかにありません")
         menu.addSeparator()
         # 右の詳細パネルの2つのボタンと同じ(ユーザーの要望)
-        act_register = menu.addAction("この部品をデータベースに登録する…")
-        act_register.setToolTip("選んだ部品の情報(リファレンス以外)を、部品データベースに登録します")
-        act_pick = menu.addAction("データベースから部品を登録する…")
-        act_pick.setToolTip("部品データベースに登録した部品を選んで、その情報を選んだ部品に入れます")
+        act_register = menu.addAction("この部品をライブラリに登録する…")
+        act_register.setToolTip("選んだ部品の情報(リファレンス以外)を、部品ライブラリに登録します")
+        act_pick = menu.addAction("ライブラリから部品情報を入力…")
+        act_pick.setToolTip("部品ライブラリに登録した部品を選んで、その情報を選んだ部品に入れます")
         menu.addSeparator()
         # 右の詳細パネルの「この部品を在庫なしとして登録する」と同じ(登録済みなら外す)
         no_stock = all(line.order_for(r).out_of_stock for r in refs)
@@ -786,7 +888,7 @@ class BomTree(QTreeWidget):
         else:
             ref_text, name, size = ref, line.name_for(ref), line.size_for(ref)
         # 部品数: 一覧で表示では同じ種類の部品の数、まとめて表示ではその行の部品の数
-        count = len(refs) if self.grouped else len(self._same_kind(ref))
+        count = line.count_of(refs if self.grouped else self._same_kind(ref))
         values = {
             COL_REF: ref_text,
             COL_NAME: name,
@@ -806,29 +908,29 @@ class BomTree(QTreeWidget):
             for k, b in enumerate(self.boards):
                 n = sum(1 for r in refs if r.rpartition(BOARD_SEP)[0] == b)
                 values[self._board_col(k)] = str(n) if n else ""
-        # 黄色: 必要数・発注先・販売コード(秋月電子のとき)・単価・URL のどれかが未入力(ユーザーの要望)
+        # 黄色: 必要数・発注先・販売コード(秋月電子のとき)・URL のどれかが未入力(ユーザーの要望)
         missing = o.missing_fields()
         if not self.grouped:  # 一覧で表示では必要数の列を出さないので、必要数では黄色にしない
             missing = [f for f in missing if f != "必要数"]
-        bg = BG_UNSET if missing else BG_ROW
+        bg = brush("row_unset" if missing else "row")
         for c, v in values.items():
             item.setText(c, v)
             item.setBackground(c, bg)
-            item.setForeground(c, TEXT)
+            item.setForeground(c, brush("text"))
             item.setData(c, HL_ROLE, None)
         # 在庫が部品数より少ない(部品数 − 在庫 > 0)→ 在庫のマスを赤。在庫が未入力なら色は付けない
         if o.stock is not None and count - o.stock > 0:
-            item.setBackground(COL_STOCK, QBrush(BG_STOCK_SHORT))
-            item.setData(COL_STOCK, HL_ROLE, BG_STOCK_SHORT)
+            item.setBackground(COL_STOCK, brush("stock_short"))
+            item.setData(COL_STOCK, HL_ROLE, "stock_short")
             item.setToolTip(COL_STOCK, f"在庫が {count - o.stock} 個足りません(部品数 {count} − 在庫 {o.stock})")
         else:
             item.setToolTip(COL_STOCK, "")
         # 必要数に0以外の数が入っている → 必要数のマスを緑
         if o.need:
-            item.setBackground(COL_NEED, QBrush(BG_NEED_SET))
-            item.setData(COL_NEED, HL_ROLE, BG_NEED_SET)
+            item.setBackground(COL_NEED, brush("need_set"))
+            item.setData(COL_NEED, HL_ROLE, "need_set")
         if not o.is_set:
-            item.setForeground(COL_SUPPLIER, TEXT_SUB)
+            item.setForeground(COL_SUPPLIER, brush("sub"))
         item.setData(0, STOCK_ROLE, o.out_of_stock)
         item.setData(COL_SUPPLIER, SID_ROLE, o.supplier)
         for c in (COL_PRICE, COL_COUNT, COL_STOCK, COL_NEED):
@@ -837,15 +939,19 @@ class BomTree(QTreeWidget):
             if c >= len(COLUMNS):  # 基板ごとの部品数(編集できない)
                 item.setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
                 if not o.out_of_stock:
-                    item.setForeground(c, TEXT_SUB)
-        item.setForeground(COL_COUNT, TEXT_SUB)  # 編集できない列なので少し薄く
-        item.setToolTip(COL_COUNT, "同じ種類の部品の数(編集できません)")
+                    item.setForeground(c, brush("sub"))
+        item.setData(0, COUNT_ROLE, line.manual)
+        if line.manual:
+            item.setToolTip(COL_COUNT, "手で追加した部品の数。ダブルクリックで変えられます")
+        else:
+            item.setForeground(COL_COUNT, brush("sub"))  # 編集できないので少し薄く
+            item.setToolTip(COL_COUNT, "同じ種類の部品の数(編集できません)")
         if o.supplier == PARTNO_SUPPLIER:
             item.setTextAlignment(COL_PARTNO, Qt.AlignLeft | Qt.AlignVCenter)
             item.setToolTip(COL_PARTNO, "")
         else:
             item.setTextAlignment(COL_PARTNO, Qt.AlignCenter)
-            item.setForeground(COL_PARTNO, TEXT_SUB)
+            item.setForeground(COL_PARTNO, brush("sub"))
             item.setToolTip(COL_PARTNO, "販売コードは、発注先が秋月電子のときに入力します")
         tip = f"回路図の値: {line.value}\nフットプリント: {line.footprint}"
         if line.description:
@@ -854,7 +960,7 @@ class BomTree(QTreeWidget):
             tip += f"\nまだ入力していない項目: {'・'.join(missing)}"
         if o.out_of_stock:
             tip += "\n在庫なしとして登録しています(赤字)"
-            red = QBrush(TEXT_NO_STOCK)
+            red = brush("no_stock")
             for c in values:  # 文字を全部赤にする(「-」などの薄い文字も)
                 item.setForeground(c, red)
         item.setToolTip(COL_NAME, tip)
@@ -881,7 +987,10 @@ class BomTree(QTreeWidget):
         ref = item.data(0, Qt.UserRole)
         refs = item.data(0, REFS_ROLE) or [ref]
         line = self._line_by_ref.get(ref)
-        if line is None or col in (COL_REF, COL_COUNT) or col >= len(COLUMNS):
+        if line is None or col == COL_REF or col >= len(COLUMNS):
+            return
+        if col == COL_COUNT:
+            self._on_count_changed(item, line, refs)
             return
         # 入力した項目を、この行のパーツ(一覧で表示なら1つ、まとめて表示ならまとめた全部)に入れる
         text = item.text(col).strip()
@@ -933,6 +1042,24 @@ class BomTree(QTreeWidget):
         self.refresh_ref(ref)  # 表示を元の値に戻す(反映はメインウィンドウが行う)
         if changes:
             self.rowsEdited.emit(changes)
+
+    def _on_count_changed(self, item: QTreeWidgetItem, line: BomLine, refs: list[str]):
+        """「部品数」の入力(手で追加した部品だけ)。同じ部品をまとめた行では、行の部品数の合計を入れる。"""
+        if not line.manual:
+            return
+        text = item.text(COL_COUNT).strip().replace(",", "").removesuffix("個")
+        self._schedule_rebuild()  # 表示を元の値に戻す(反映はメインウィンドウが行う)
+        try:
+            n = int(text)
+        except ValueError:
+            n = 0
+        if n < 1:
+            self.editRejected.emit("部品数には 1 以上の整数を入力してください。")
+        elif n < len(refs):
+            self.editRejected.emit(f"この行には、追加した部品が {len(refs)} 件まとまっています。部品数は {len(refs)} 以上にするか、"
+                                   "「一覧で表示」で要らない部品を削除してください。")
+        elif n != line.count_of(refs):
+            self.countEdited.emit(refs, n)
 
     def refresh_ref(self, ref: str):
         """1行だけ表示を更新する(一覧で表示のとき)。まとめて表示では、まとまり方が
@@ -991,7 +1118,7 @@ class BomTree(QTreeWidget):
         text = QGuiApplication.clipboard().text()
         text = text.splitlines()[0] if text.strip() else ""
         text = text.split(chr(9))[0].strip()  # chr(9) はタブ(Excel のマスの区切り)
-        if col not in EDITABLE or not text:
+        if not can_edit(self.indexFromItem(item, col)) or not text:
             return
         if col == COL_PARTNO and item.data(COL_SUPPLIER, SID_ROLE) != PARTNO_SUPPLIER:
             return  # 「-」のマス(秋月電子でない行)は入力しない
@@ -1001,6 +1128,13 @@ class BomTree(QTreeWidget):
                 item.setData(col, SID_ROLE, sid)  # itemChanged → _on_item_changed で反映
         elif text != item.text(col):
             item.setText(col, text)  # 数字でない単価などは、入力したときと同じく知らせて戻す
+
+    def focusNextPrevChild(self, forward: bool) -> bool:
+        """Tab で右のマス、Shift+Tab で左のマスへ(Excel と同じ。ユーザーの要望)。端のマスでは動かない。"""
+        if self._cell_row() is None:
+            return super().focusNextPrevChild(forward)
+        self._move_column(1 if forward else -1)
+        return True
 
     def keyPressEvent(self, e):
         item = self._cell_row()
@@ -1022,7 +1156,12 @@ class BomTree(QTreeWidget):
         super().keyPressEvent(e)
 
     def closeEditor(self, editor, hint):
-        """入力中に Enter を押して確定したら、Excel のように下の行へ動く。"""
+        """入力中に Enter を押して確定したら、Excel のように下の行へ動く。Tab なら右、Shift+Tab なら左のマスへ。"""
+        if hint in (QAbstractItemDelegate.EditNextItem, QAbstractItemDelegate.EditPreviousItem):
+            super().closeEditor(editor, QAbstractItemDelegate.NoHint)
+            if self._cell_row() is not None:
+                self._move_column(1 if hint == QAbstractItemDelegate.EditNextItem else -1)
+            return
         super().closeEditor(editor, hint)
         if hint == QAbstractItemDelegate.SubmitModelCache:
             nxt = self.moveCursor(QAbstractItemView.MoveDown, Qt.NoModifier)

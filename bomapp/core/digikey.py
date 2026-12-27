@@ -40,7 +40,11 @@ TIMEOUT = 15  # 秒
 
 
 class DigiKeyError(Exception):
-    """API で情報を取れなかった(画面に出す文)。"""
+    """API で情報を取れなかった(画面に出す文)。gone: その商品がない(404)。"""
+
+    def __init__(self, message: str, gone: bool = False):
+        super().__init__(message)
+        self.gone = gone
 
 
 @dataclass
@@ -171,7 +175,7 @@ class DigiKeyClient:
                 msg = json.loads(body).get("ErrorMessage") or json.loads(body).get("detail") or ""
             except (ValueError, AttributeError):
                 msg = body[:200]
-            raise DigiKeyError(_http_message(ex.code, msg)) from ex
+            raise DigiKeyError(_http_message(ex.code, msg), gone=ex.code == 404) from ex
         except Exception as ex:  # 通信できない・時間切れ など
             raise DigiKeyError(f"DigiKey に接続できませんでした({ex})。") from ex
 

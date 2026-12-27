@@ -17,14 +17,19 @@ class Settings:
     # Google ドライブのチームの部品DBに参加するか、このパソコンだけで使うかを選ぶ(ユーザーの要望)
     db_path: str = ""
     db_setup_asked: bool = False  # 初めて起動したときに、部品DBの場所を聞いたか
+    # 起動するたびに「ソフトを初めて使う人へ」を出すか。初めて起動したときに True にし、画面のチェックで False にする。
+    # 以前の版から使っている人には出さないよう、最初は False
+    show_start_guide: bool = False
     last_dir: str = ""        # 最後に開いた・保存したフォルダ
     last_pdf_dir: str = ""    # 最後に回路図PDFを開いたフォルダ(上の欄をクリックしたときに使う)
     # 一覧の表示: False=「一覧で表示」、True=「まとめて表示」。初めて起動したときは「まとめて表示」(ユーザーの要望)
     view_grouped: bool = True
     column_widths: dict[str, int] = field(default_factory=dict)  # 自分で変えた列の幅(ない列は最初の幅)
     table_zoom: int = 100  # 表の拡大・縮小(%)
+    theme: str = "system"  # 配色: system(Windows の設定に合わせる)/ light / dark(ユーザーの要望)
     exclude_mounting_holes: bool = True
     detail_collapsed: bool = False  # 右の「選択中の部品」パネルを折りたたんでいるか
+    drop_collapsed: bool = False    # 上の点線の欄(PDFをドラッグする場所)を折りたたんでいるか
     search_urls: dict[str, str] = field(default_factory=dict)  # 検索URLの上書き
     # 発注先の一覧(表示順)。秋月・千石・DigiKey は ID、自分で追加したものは名前。
     # None は「まだ一度も設定していない」(初回起動時に部品DBの内容から作る)
@@ -38,6 +43,10 @@ class Settings:
     user_id: str = ""     # このパソコンのこのユーザーの印(自動で作る。編集の記録のファイル名)
     user_name: str = ""   # ほかの人に見せる名前
     team_dir: str = ""    # チームの共有フォルダ(部品DB・発注先の一覧を置く)。空なら使わない
+
+    # 回路図PDFの場所 → 元の KiCad の回路図(.kicad_sch)の場所。「KiCad から更新」で使う。
+    # パソコンごとに場所が違うので、部品リストには入れない
+    sch_paths: dict[str, str] = field(default_factory=dict)
 
     # アップデート(GitHub の Releases)
     update_check: bool = True      # 起動したときに新しい版を確かめるか

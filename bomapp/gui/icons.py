@@ -12,11 +12,15 @@ from pathlib import Path
 from PySide6.QtCore import QBuffer, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
+from . import theme
+
 _SIZES = (16, 20, 24, 32, 40, 48, 64)
 _ICO_SIZES = _SIZES + (128, 256)  # アプリとファイルのアイコン
 BUTTON_ICON_SIZE = QSize(25, 20)  # 右の5は、ボタンの文字との間のすき間
 _LINE, _ARROW, _CROSS = "#3A3F47", "#1F6FC2", "#D03030"  # 線・矢印・バツ印と斜線
-_DISABLED, _ON_HIGHLIGHT = "#B8BDC5", "#FFFFFF"
+_ON_HIGHLIGHT = "#FFFFFF"
+# 画面のアイコンの色(配色で変わる)。アプリとファイルのアイコンは、上の色のまま
+_THEMED = {_LINE: "icon_line", _ARROW: "icon_arrow", _CROSS: "icon_cross"}
 
 
 class _Pen:
@@ -25,8 +29,11 @@ class _Pen:
     def __init__(self, p: QPainter, color: str | None):
         self.p, self.color = p, color
 
+    def pick(self, color: str) -> QColor:
+        return QColor(self.color or theme.color(_THEMED[color]))
+
     def use(self, color: str, width: float = 1.8):
-        pen = QPen(QColor(self.color or color), width)
+        pen = QPen(self.pick(color), width)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         self.p.setPen(pen)
@@ -140,7 +147,7 @@ def _db_register(d: _Pen):
     d.p.drawPolygon(pen)
     d.p.setCompositionMode(QPainter.CompositionMode_SourceOver)
     d.use(_ARROW, 0.8)
-    d.p.setBrush(QColor(d.color or _ARROW))
+    d.p.setBrush(d.pick(_ARROW))
     d.p.drawPolygon(pen)
 
 
@@ -151,6 +158,21 @@ def _db_pick(d: _Pen):
             halo=3.6)
     d.lines(_ARROW, ((2.4, 9.6), (1, 13.1), (4.2, 14.9)), ((21.6, 9.6), (23, 13.1), (19.8, 14.9)),
             width=1.8)
+
+
+def _db_fill(d: _Pen):
+    """開いた本から、部品(IC)が飛び出してくる(部品を一括で反映。絵柄はユーザーの指定)。"""
+    _book(d, 10.4, 15.6, 7)
+    d.lines(_ARROW, ((4.4, 10.4), (2.2, 8.2)), ((19.6, 10.4), (21.8, 8.2)), width=1.5)  # 飛び出す勢い
+    d.p.save()
+    d.p.translate(12, 6)
+    d.p.rotate(-14)
+    d.use(_ARROW, 1.2)
+    for x in (-3.3, 0, 3.3):  # 足
+        d.line((x, -5), (x, 5))
+    d.p.setBrush(d.pick(_ARROW))
+    d.p.drawRoundedRect(QRectF(-5, -2.6, 10, 5.2), 0.6, 0.6)
+    d.p.restore()
 
 
 def _no_stock(d: _Pen):
@@ -188,6 +210,17 @@ def _refresh(d: _Pen):
         d.line(ends[0], (x, y), ends[1])
 
 
+def _beginner(d: _Pen):
+    """初心者マーク(左が黄色、右が緑。絵柄はユーザーの指定)。色は配色で変えない。"""
+    for s, color in ((-1, "#F7C600"), (1, "#1E9E50")):
+        half = QPolygonF([QPointF(12, 6.6), QPointF(12 + s * 8.4, 1.6), QPointF(12 + s * 8.4, 16.2),
+                          QPointF(12, 22.4)])
+        d.use(_LINE, 1.4)
+        if d.color is None:
+            d.p.setBrush(QColor(color))
+        d.p.drawPolygon(half)
+
+
 def _delete(d: _Pen):
     """ごみ箱。"""
     d.use(_LINE, 1.8)
@@ -208,7 +241,7 @@ def _merge(d: _Pen):
         d.p.setBrush(Qt.black)  # 下の紙の線を隠す
         d.p.drawPolygon(paper)
         d.p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        d.p.setBrush(Qt.NoBrush if d.color else QColor("#FFFFFF"))
+        d.p.setBrush(Qt.NoBrush if d.color else theme.qcolor("icon_paper"))
         d.p.drawPolygon(paper)
     d.use(_LINE, 1.4)
     d.line((x + 8.6, y), (x + 8.6, y + 4.4), (x + 13, y + 4.4))
@@ -226,12 +259,14 @@ _DRAW = {
     "refresh": _refresh,          # 回る2本の矢印(URLから再度商品の情報を読み込む)
     "same_kind": _same_kind,      # 横線3本(同じ種類のパーツの一覧を表示)
     "apply_same": _apply_same,    # 横線3本 + 右下から中心への矢印(まとめて反映する)
-    "db": _db,                    # 本(部品データベース)
+    "db": _db,                    # 本(部品ライブラリ)
     "db_register": _db_register,  # 本 + 書き加えているペン
     "db_pick": _db_pick,          # 本 + ページから左右へ出ていく矢印
+    "db_fill": _db_fill,          # 本 + 飛び出してくる部品(部品を一括で反映)
     "no_stock": _no_stock,        # 段ボール3つ + 全体に大きなバツ印
     "hide": _hide,                # 目 + 斜線
     "merge": _merge,              # 重なった紙(複数の部品リストを統合)
+    "beginner": _beginner,        # 初心者マーク(ソフトを初めて使う人へ)
     "delete": _delete,            # ごみ箱(手で追加した部品の「部品の削除」)
 }
 
@@ -255,7 +290,7 @@ def action_icon(name: str, menu: bool = False, padded: bool = True) -> QIcon:
     for size in _SIZES:
         gap = size // 4 if padded and not menu else 0
         icon.addPixmap(_pixmap(name, size, None, gap), QIcon.Normal)
-        icon.addPixmap(_pixmap(name, size, _DISABLED, gap), QIcon.Disabled)
+        icon.addPixmap(_pixmap(name, size, theme.color("icon_disabled"), gap), QIcon.Disabled)
         if menu:
             icon.addPixmap(_pixmap(name, size, _ON_HIGHLIGHT), QIcon.Active)
     return icon

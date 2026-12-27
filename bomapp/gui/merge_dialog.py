@@ -125,14 +125,14 @@ class MergeDialog(QDialog):
         for doc in self.docs:
             names = "、".join(board_name(doc, i) for i in range(len(doc.sources))) or "(なし)"
             item = QTreeWidgetItem([Path(doc.path).name, names,
-                                    f"{len(doc.manual)} 個を入れる" if doc.manual else "なし"])
+                                    f"{sum(m.count for m in doc.manual)} 個を入れる" if doc.manual else "なし"])
             item.setToolTip(0, doc.path)
             item.setToolTip(1, names)
             if doc.manual:
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(COL_MANUAL, Qt.Unchecked if doc.path in self._no_manual
                                    else Qt.Checked)
-                item.setToolTip(COL_MANUAL, "\n".join(m.name for m in doc.manual))
+                item.setToolTip(COL_MANUAL, "\n".join(m.name + (f"({m.count}個)" if m.count > 1 else "") for m in doc.manual))
             self.list.addTopLevelItem(item)
         self.list.blockSignals(False)
         self._refresh_groups()
@@ -196,7 +196,7 @@ class MergeDialog(QDialog):
             self.lbl_result.setText("「部品リストを追加…」で、統合する部品リストを2つ以上選んでください。")
             return
         doc = self.merged()
-        n = len(doc.target_parts(self.exclude_holes)) + len(doc.manual)
+        n = len(doc.target_parts(self.exclude_holes)) + sum(m.count for m in doc.manual)
         names = "、".join(s.name for s in doc.sources) or "なし"
         self.lbl_result.setText(f"統合後: 基板 {len(doc.sources)} 枚({names})、部品 {n} 個"
                                 + (f"(うち非表示 {len(doc.hidden)} 個)" if doc.hidden else ""))

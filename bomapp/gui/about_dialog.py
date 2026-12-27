@@ -90,7 +90,7 @@ class AboutDialog(QDialog):
         places = ""
         if db_path or settings_path:
             places = ("<h3>データの場所</h3><p>"
-                      + (f"部品データベース: {db_path}<br>" if db_path else "")
+                      + (f"部品ライブラリ: {db_path}<br>" if db_path else "")
                       + (f"設定ファイル: {settings_path}" if settings_path else "") + "</p>")
         self.text.setHtml("<h2>利用上の注意</h2>" + NOTICE_HTML + places)
         lay.addWidget(self.text, 1)

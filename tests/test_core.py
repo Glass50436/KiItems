@@ -3,6 +3,7 @@
 import json
 import sys
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,19 @@ from bomapp.core.partsdb import DbEntry
 PDF = os.environ.get("BOM_TEST_PDF", "")
 
 
+@pytest.fixture(autouse=True)
+def _no_first_run_dialog(request, monkeypatch):
+    """画面を作ると、0.3秒後に「初回の案内」が開く。前のテストの画面の案内が、あとのテストの途中で開いて
+    止まらないように、案内そのもののテスト以外では出さない。"""
+    if request.node.name != "test_missing_db_notice":
+        try:
+            from bomapp.gui.main_window import MainWindow
+        except ImportError:  # PySide6 がない
+            return
+        monkeypatch.setattr(MainWindow, "_real_first_run", MainWindow._first_run, raising=False)
+        monkeypatch.setattr(MainWindow, "_first_run", lambda self: None)
+
+
 def test_parse_shm_unicode():
     js = 'ShM([\n["Reference = C1"],\n["Value = 1\\u03BCF"],\n["Footprint = Capacitor_SMD:C_0805_2012Metric"],\n]);'
     d = parse_shm_script(js)
@@ -27,6 +41,18 @@ def test_size_and_sort():
     assert size_from_footprint("Resistor_SMD:R_1206_3216Metric") == "3216"  # ミリ表記
     assert size_from_footprint("Package_TO_SOT_SMD:SOT-23") == "SOT-23"
     assert sorted(["R10", "R2", "R1"], key=natural_key) == ["R1", "R2", "R10"]
+
+
+def test_through_hole_size(tmp_path: Path):
+    """スルーホールの抵抗・コンデンサーのサイズ(1.8.0)。検索の言葉には入れない。"""
+    fp = "Capacitor_THT:CP_Radial_D5.0mm_P2.50mm"
+    assert size_from_footprint(fp) == size_from_footprint("Resistor_THT:R_Axial_DIN0207") == "スルーホール"
+    assert size_from_footprint("Diode_THT:D_DO-35") == ""  # ほかの部品はそのまま
+    line = group_parts([Part("C1", "100uF", fp)])[0]
+    assert line.display_size == "スルーホール" and line.search_keyword == "100uF"
+    # 部品DBの以前の登録: 空なら出す、手で入れたサイズは残す
+    assert DbEntry.from_dict({"value": "100uF", "footprint": fp, "size": ""}).display_size == "スルーホール"
+    assert DbEntry.from_dict({"value": "100uF", "footprint": fp, "size": "5mm"}).display_size == "5mm"
 
 
 def test_search_keyword():
@@ -417,11 +443,12 @@ def test_subtotal_uses_need():
 
 
 def test_missing_fields():
-    """黄色の行の条件: 必要数・発注先・単価・URL と、秋月電子なら販売コードのどれかが未入力。"""
+    """黄色の行の条件: 必要数・発注先・URL と、秋月電子なら(単価は入れない)販売コードのどれかが未入力。"""
     from bomapp.core.models import OrderInfo
     full = dict(need=2, supplier="digikey", unit_price=10, url="https://x")
     assert OrderInfo(**full).missing_fields() == []
-    assert OrderInfo().missing_fields() == ["必要数", "発注先", "単価", "URL"]
+    assert OrderInfo().missing_fields() == ["必要数", "発注先", "URL"]
+    assert OrderInfo(**dict(full, unit_price=None)).missing_fields() == []
     assert OrderInfo(**dict(full, supplier="akizuki")).missing_fields() == ["販売コード"]
     assert OrderInfo(**dict(full, supplier="akizuki"), part_no="P-1").missing_fields() == []
     assert OrderInfo(**dict(full, need=None)).missing_fields() == ["必要数"]
@@ -1154,6 +1181,383 @@ def test_board_filter(tmp_path: Path, monkeypatch):
     app.processEvents()
 
 
+def test_list_operations(tmp_path: Path, monkeypatch):
+    """一覧の操作(1.8.0): 折りたたんだ見出しが動かない・Tab・「+ 部品を追加」・右のパネル。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import bom_tree as bt
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda *a, **k: None)
+    w = MainWindow()
+    r, c = "Resistor_SMD:R_0603_1608Metric", "Capacitor_THT:C_Disc"
+    w._set_document(BomDocument(parts=[Part(f"R{i}", f"{i}k", r) for i in range(1, 31)]
+                                + [Part(f"C{i}", f"{i}uF", c) for i in range(1, 31)]), None)
+    w.resize(1200, 600)
+    w.show()
+    app.processEvents()
+    tree, bar, vp = w.tree, w.tree.verticalScrollBar(), w.tree.viewport()
+    head = tree.topLevelItem(1)
+    bar.setValue(28)  # コンデンサーの見出しが、上から数行目に見える位置
+    app.processEvents()
+    pos = tree.visualItemRect(head).center()
+    assert vp.rect().contains(pos)
+    y = pos.y()
+    for opened in (False, True, False):  # 同じ場所を続けて押せる
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(20, y))
+        app.processEvents()
+        assert head.isExpanded() == opened and tree.visualItemRect(head).center().y() == y
+    # すばやく続けて押しても(Windows では2回に1回がダブルクリックとして届く)、1回ごとに開閉する
+    def send(kind, buttons):
+        p = QPoint(20, y)
+        app.sendEvent(vp, QMouseEvent(kind, QPointF(p), QPointF(vp.mapToGlobal(p)), Qt.LeftButton,
+                                      buttons, Qt.NoModifier))
+    states = []
+    for k in range(5):
+        send(QEvent.MouseButtonDblClick if k % 2 else QEvent.MouseButtonPress, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, Qt.NoButton)
+        states.append(head.isExpanded())
+    app.processEvents()
+    assert states == [True, False, True, False, True]
+    QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(20, y))
+    app.processEvents()
+    assert not head.isExpanded() and tree.visualItemRect(head).center().y() == y
+    assert tree._tail > 0
+    w._rebuild_lines()  # 作り直しても(編集など)動かない
+    app.processEvents()
+    head = tree.topLevelItem(1)
+    assert tree.visualItemRect(head).center().y() == y
+    bar.setValue(0)     # 上へ動かすと、余白はなくなる
+    app.processEvents()
+    assert tree._tail == 0 and bar.maximum() < 28
+    tree.set_text_filter("30k")
+    app.processEvents()
+    assert bar.maximum() == 0
+    tree.set_text_filter("")
+
+    # Tab / Shift+Tab
+    assert tree.select_ref("R1")
+    tree.setCurrentItem(tree.currentItem(), bt.COL_NAME)
+    tree.setFocus()
+    QTest.keyClick(tree, Qt.Key_Tab)
+    assert tree.currentColumn() == bt.COL_SIZE and tree.current_ref() == "R1"
+    QTest.keyClick(tree, Qt.Key_Backtab)
+    assert tree.currentColumn() == bt.COL_NAME
+    tree.editItem(tree.currentItem(), bt.COL_NAME)
+    editor = tree.findChild(widgets.QLineEdit)
+    editor.setText("抵抗A")
+    QTest.keyClick(editor, Qt.Key_Tab)
+    app.processEvents()
+    assert tree._line_by_ref["R1"].name_for("R1") == "抵抗A"
+    assert tree.current_ref() == "R1" and tree.currentColumn() == bt.COL_SIZE
+    tree.setCurrentItem(tree.currentItem(), bt.COL_NOTE)
+    QTest.keyClick(tree, Qt.Key_Tab)
+    assert tree.currentColumn() == bt.COL_NOTE  # 右端では動かない
+
+    # 「+ 部品を追加」は文字の上だけ
+    added = []
+    tree.addPartRequested.disconnect()
+    tree.addPartRequested.connect(added.append)
+    top = tree.topLevelItem(0)
+    add = top.child(top.childCount() - 1)
+    tree.scrollToItem(add)
+    rect = tree.visualItemRect(add)
+    QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(rect.left() + 400, rect.center().y()))
+    assert added == []
+    QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, QPoint(rect.left() + 30, rect.center().y()))
+    assert added == ["抵抗"]
+
+    # 右のパネルを折りたたむと、「«」は下のアイコンの中心より少し左(1px)に出る(スクロールバーがあってもなくても)
+    w.btn_fold.click()
+    for height in (900, 420):
+        w.resize(1200, height)
+        app.processEvents()
+        app.processEvents()
+        centers = [b.mapTo(w, b.rect().center()).x() for b in (w.btn_fold, w.strip_search)]
+        assert centers[0] == centers[1] - 1, (height, centers)
+    w.btn_fold.click()
+    w.resize(1200, 600)
+
+    # 右のパネルの商品名・URL・メモ
+    url = "https://example.com/" + "a" * 300
+    w.apply_row_orders({"R1": {"product_name": "カーボン抵抗", "url": url, "note": "<b>予備</b>"}})
+    assert tree.select_ref("R1")
+    assert w.lbl_product.text() == "カーボン抵抗" and w.lbl_note.text() == "<b>予備</b>"
+    assert "…" in w.lbl_url.text() and w.lbl_url.toolTip() == url
+    assert w.detail.width() <= w.detail_scroll.viewport().width()
+    # 3行以上になる文は2行まで。「…」で全部出て、別の部品を選ぶと2行に戻る
+    long = "とても長い商品の説明です。" * 12
+    for text, over in (("短い", False), (long, True)):
+        w.apply_row_orders({"R1": {"product_name": text, "note": "x"}})
+        assert tree.select_ref("R1")
+        app.processEvents()
+        assert w.lbl_product.btn.isHidden() == (not over)
+    shown = w.lbl_product.label
+    assert shown.text().count("\n") == 1 and shown.text().endswith("…")
+    h = shown.height()
+    assert h < shown.fontMetrics().lineSpacing() * 3
+    w.lbl_product.btn.click()
+    app.processEvents()
+    assert shown.text() == long and shown.height() > h
+    w._update_detail()
+    assert w.lbl_product.expanded  # 同じ部品なら開いたまま
+    assert tree.select_ref("R2")
+    assert not w.lbl_product.expanded
+    assert w.lbl_product.text() == w.lbl_note.text() == w.lbl_url.text() == "-"
+    w._modified = False
+    w.close()
+    app.processEvents()
+
+
+def test_rename_board_from_header(tmp_path: Path, monkeypatch):
+    """基板の列の見出しを右クリックして、基板名を変えられる(1.8.0)。列の幅も引き継ぐ。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from PySide6.QtCore import QPoint
+    from bomapp.core.project import BomDocument, PdfSource
+    from bomapp.gui import bom_tree, main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda s: None)
+    w = mw.MainWindow()
+    w.resize(1800, 700)
+    r = "Resistor_SMD:R_0603_1608Metric"
+    w._set_document(BomDocument(sources=[PdfSource("v1", "", [Part("R1", "1k", r)]),
+                                         PdfSource("v2", "", [Part("R1", "1k", r)])]), None)
+    w.show()
+    app.processEvents()
+    t, first = w.tree, len(bom_tree.COLUMNS)
+    t.column_widths["board:v2"] = 150
+    texts = []
+
+    class Menu(widgets.QMenu):
+        def exec(self, *a):
+            texts.append([x.text() for x in self.actions()])
+            for x in self.actions():
+                if "名前を変更" in x.text():
+                    x.trigger()
+    monkeypatch.setattr(bom_tree, "QMenu", Menu)
+    monkeypatch.setattr(mw.QInputDialog, "getText", lambda *a, **k: ("新しい基板", True))
+
+    def right_click(col):
+        t._header_menu(QPoint(t.header().sectionViewportPosition(col) + 3, 3))
+    right_click(bom_tree.COL_NAME)
+    assert not any("名前を変更" in x for x in texts[0])  # ふつうの列には出さない
+    right_click(first + 1)
+    assert texts[1][0] == "「v2」の名前を変更…"
+    assert [s.name for s in w.doc.sources] == ["v1", "新しい基板"]
+    assert t.headerItem().text(first + 1) == "新しい基板" and "新しい基板:R1" in t._line_by_ref
+    app.processEvents()
+    assert t.columnWidth(first + 1) == 150
+    w.undo_stack.undo()
+    assert t.headerItem().text(first + 1) == "v2" and t.columnWidth(first + 1) == 150
+    w._modified = False
+    w.close()
+
+
+def test_theme_colors():
+    """配色の表: 文字が読める濃さの差があり、一覧の色は名前に戻せる。色はほかのファイルに直接書かない。"""
+    import re
+    pytest.importorskip("PySide6.QtWidgets")
+    from bomapp.gui import theme
+
+    def luminance(c):
+        v = [int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in v)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    def contrast(a, b):
+        hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+    rows = ("row", "row_unset", "row_same", "sel_row", "stock_short", "need_set", "base")
+    pairs = [("text", b) for b in rows + ("window", "button", "head", "view_button", "tooltip", "key")]
+    pairs += [("sub", b) for b in ("row", "base", "window")] + [("no_stock", b) for b in ("row", "sel_row")]
+    pairs += [("on_highlight", "sel_cell"), ("cat_text", "cat"), ("add", "row"), ("drop_text", "drop"),
+              ("bar_text", "bar"), ("hint", "window"), ("danger", "window"), ("warn", "window"),
+              ("danger", "base"), ("heading", "base"), ("link", "base"), ("link", "window")]
+    for dark in (0, 1):
+        for a, b in pairs:
+            ratio = contrast(theme.COLORS[a][dark], theme.COLORS[b][dark])
+            assert ratio >= (4.5 if dark else 4.1), (a, b, dark, round(ratio, 2))
+        for names in (theme.ITEM_TEXT, theme.ITEM_BACK):
+            assert len({theme.COLORS[n][dark].lower() for n in names}) == len(names)
+    for f in Path(theme.__file__).parent.glob("*.py"):
+        text = f.read_text(encoding="utf-8")
+        assert not (set(re.findall(r"@([a-z_]+)[; ]", text)) - set(theme.COLORS)), f.name
+        if f.name not in ("theme.py", "icons.py"):
+            assert not re.findall(r"#[0-9A-Fa-f]{6}\b|color: *#", text), f.name
+
+
+def test_theme_switch(tmp_path: Path, monkeypatch):
+    """ダークモード(1.8.0): 開いている画面もその場で変わり、入力中のマスは消えない。設定は次も同じ。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.config import Settings
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw, theme
+    from bomapp.gui.bom_tree import COL_NAME, COL_STOCK
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda s: None)
+    old_palette, old_style = app.palette(), app.styleSheet()
+    try:
+        theme.set_mode(theme.LIGHT)
+        w = mw.MainWindow()
+        w._set_document(BomDocument(parts=[Part("R1", "1k", "x"), Part("R2", "2k", "x")]), None)
+        w.apply_row_orders({"R1": OrderInfo(supplier="akizuki", stock=0, need=2, out_of_stock=True).to_dict()})
+        w.tree.set_grouped(False)
+        w.show_help()
+        w.show()
+        app.processEvents()
+        assert w.act_themes[theme.SYSTEM].isChecked()  # 最初は Windows の設定に合わせる
+
+        def look():
+            head = w.tree.topLevelItem(0)
+            r1, r2 = head.child(0), head.child(1)
+            return [head.background(0).color().name(), r1.foreground(COL_NAME).color().name(),
+                    r1.background(COL_STOCK).color().name(), r2.background(COL_NAME).color().name(),
+                    app.palette().window().color().name()]
+
+        def want():
+            return [theme.color(n).lower() for n in ("cat", "no_stock", "stock_short", "row_unset", "window")]
+        assert look() == want()
+        light = look()
+        edits = []
+        w.tree.rowsEdited.connect(lambda *a: edits.append(a))
+        item = w.tree.topLevelItem(0).child(1)
+        w.tree.setCurrentItem(item, COL_NAME)
+        w.tree.editItem(item, COL_NAME)
+        editor = w.tree.findChild(widgets.QLineEdit)
+        assert editor is not None
+        icon = w.btn_fold.icon().cacheKey()
+        w.act_themes[theme.DARK].trigger()
+        assert theme.is_dark() and look() == want() and not set(look()) & set(light)
+        assert w.tree.findChild(widgets.QLineEdit) is editor and not edits
+        assert theme.color("drop") in w.drop.styleSheet() and "@" not in w.drop.styleSheet()
+        assert w.btn_fold.icon().cacheKey() != icon
+        assert theme.color("heading").lower() in w._help.text.toHtml().lower()
+        assert Settings.load().theme == theme.DARK
+        w.tree.rebuild()  # 作り直しても同じ
+        assert look() == want()
+        monkeypatch.setattr(widgets.QMessageBox, "question", lambda *a, **k: widgets.QMessageBox.Yes)
+        w.reset_view()
+        assert Settings.load().theme == theme.SYSTEM and w.act_themes[theme.SYSTEM].isChecked()
+        w._modified = False
+        w.close()
+    finally:
+        theme.set_mode(theme.LIGHT)
+        app.setPalette(old_palette)
+        app.setStyleSheet(old_style)
+
+
+def test_reset_view(tmp_path: Path, monkeypatch):
+    """「設定 → 表示を初期化」: 表示の設定だけを、最初の状態に戻す(1.8.0)。"""
+    from dataclasses import asdict
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.config import Settings
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda s: None)
+    monkeypatch.setattr(mw.theme, "set_mode", lambda m: None)  # 配色は test_theme_switch で確かめる
+    monkeypatch.setattr(mw, "WINDOW_SIZE", (790, 700))  # テスト用の画面(800×800)に収まる大きさ
+    w = mw.MainWindow()
+    w._set_document(BomDocument(parts=[Part("R1", "1k", "x"), Part("R2", "1k", "x"), Part("C1", "1u", "x")]), None)
+    w._modified = False
+    w.show()
+    app.processEvents()
+
+    def state():
+        t = w.tree
+        return ([t.columnWidth(c) for c in range(t.columnCount())], t.zoom, t.grouped, w.split.sizes(),
+                w.drop.isVisible(), w.detail_scroll.isVisible(), w.size(), t.topLevelItem(0).isExpanded())
+    first, saved = state(), asdict(w.settings)
+    w.settings.user_name = "名前"
+    w.settings.exclude_mounting_holes = False
+
+    def change():
+        w.resize(1000, 600)
+        w.tree.set_zoom(150)
+        w.tree.column_widths["note"] = 400
+        w.tree._apply_widths()
+        w.set_grouped_view(False)
+        w.set_drop_collapsed(True)
+        w.split.setSizes([500, 480])
+        w.set_detail_collapsed(True)
+        w.tree._on_item_clicked(w.tree.topLevelItem(0), 0)
+        app.processEvents()
+    change()
+    changed = state()
+    answers = [widgets.QMessageBox.No, widgets.QMessageBox.Yes, widgets.QMessageBox.Yes]
+    monkeypatch.setattr(widgets.QMessageBox, "question", lambda *a, **k: answers.pop(0))
+    w.act_reset_view.trigger()
+    assert state() == changed != first  # 「いいえ」なら変えない
+    for _ in range(2):  # 2回目は、もう最初の状態
+        w.act_reset_view.trigger()
+        app.processEvents()
+        assert state() == first
+    s = asdict(Settings.load())
+    assert s == dict(saved, user_name="名前", exclude_mounting_holes=False)
+    assert not w._modified and w.undo_stack.count() == 0
+    w.close()
+
+
+def test_drop_area_fold(tmp_path: Path, monkeypatch):
+    """上の点線の欄の折りたたみ(1.8.0): PDFを取り込んでも、起動し直しても、折りたたんだまま。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda *a, **k: None)
+    w = MainWindow()
+    assert not w.drop.isHidden()
+    w.btn_drop_fold.click()
+    assert w.drop.isHidden() and w.acceptDrops()  # ウィンドウへのドロップは使える
+    w._set_document(BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/main.pdf"), None)
+    assert w.drop.isHidden()
+    w._modified = False
+    w.close()
+    w = MainWindow()
+    assert w.drop.isHidden()
+    w.btn_drop_fold.click()
+    assert not w.drop.isHidden()
+    w._modified = False
+    w.close()
+
+
+def test_drop_area_is_tall_when_empty(tmp_path: Path, monkeypatch):
+    """上の点線の欄は、部品リストが空のあいだだけ約3倍の高さ(1.8.0)。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_first_run", lambda *a, **k: None)
+    w = MainWindow()
+    w.show()
+
+    def height():
+        app.processEvents()
+        return w.drop.height()
+    w.new_document()
+    tall = height()
+    w.doc.add_manual("ねじ", "M3", "その他")
+    w._rebuild_lines()
+    normal = height()
+    assert 2.5 < tall / normal < 3.7
+    w._modified = False
+    w.new_document()
+    assert height() == tall
+    w._set_document(BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/main.pdf"), None)
+    assert height() == normal
+    w._modified = False
+    w.close()
+
+
 def test_column_widths(tmp_path: Path, monkeypatch):
     """列の幅(1.4.0): 見出しの境目のドラッグで変わり、作り直し・表示の切り替え・再起動でも残る。"""
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -1239,7 +1643,7 @@ def test_table_zoom(tmp_path: Path, monkeypatch):
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
     app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
-    from main import STYLE
+    from bomapp.gui.theme import APP_STYLE, fill
     from bomapp.core.config import Settings
     from bomapp.core.project import BomDocument
     from bomapp.gui.bom_tree import BASE_FONT_PT, COL_NAME, COL_URL, ZOOM_MAX, ZOOM_MIN
@@ -1247,8 +1651,8 @@ def test_table_zoom(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(MainWindow, "_first_run", lambda self: None)  # 失敗したときに画面で止まらないように
     r = "Resistor_SMD:R_0603_1608Metric"
     old_style = app.styleSheet()
-    app.setStyleSheet(STYLE)
-    assert f"QTreeView {{ font-size: {BASE_FONT_PT}pt; }}" in STYLE  # 100% の大きさは同じ
+    app.setStyleSheet(fill(APP_STYLE))
+    assert f"QTreeView {{ font-size: {BASE_FONT_PT}pt; }}" in fill(APP_STYLE)  # 100% の大きさは同じ
 
     def window():
         w = MainWindow()
@@ -1488,7 +1892,7 @@ def test_pdf_update_other_board_and_shared(tmp_path: Path):
 
 
 def test_choose_db_file(tmp_path: Path, monkeypatch):
-    """「部品データベースのファイルを直接選ぶ」: なければその場で作って今の登録を写し、あればそれを使う。"""
+    """「部品ライブラリのファイルを直接選ぶ」: なければその場で作って今の登録を写し、あればそれを使う。"""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
@@ -1605,7 +2009,7 @@ def test_missing_db_notice(tmp_path: Path, monkeypatch):
 
 
 def test_register_note(tmp_path: Path, monkeypatch):
-    """「この部品をデータベースに登録する」の画面で書いたメモが部品DBに入る。部品リストのメモは変わらない。"""
+    """「この部品をライブラリに登録する」の画面で書いたメモが部品DBに入る。部品リストのメモは変わらない。"""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -1635,6 +2039,365 @@ def test_register_note(tmp_path: Path, monkeypatch):
     assert [e.order.note for e in PartsDB(w.db.path).entries] == ["5V で使う"]
     assert seen == ["前のメモ", "前のメモ"]  # 部品リストのメモが最初から入っていて、書き換えても変わらない
     assert w.lines[0].order_for("R1").note == "前のメモ"
+    w._modified = False
+
+
+def test_register_overwrite(tmp_path: Path, monkeypatch):
+    """「この部品をライブラリに登録する」で、すでにある登録に上書きする(1.8.0)。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+    from bomapp.core.project import BomDocument
+    from bomapp.gui.main_window import MainWindow
+    from bomapp.gui.partsdb_dialogs import OverwriteDialog, RegisterDialog
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    fp, old_day = "Resistor_SMD:R_0603_1608Metric", "2026-01-02T03:04:05"
+
+    def entry(i, **kw):
+        return DbEntry(value="10k", footprint=fp, id=i, registered=old_day, order=OrderInfo(**kw))
+    w = MainWindow()
+    doc = BomDocument(parts=[Part("R1", "10k", fp)], source_pdf="C:/x/main.pdf")
+    doc.set_row_order("R1", OrderInfo(supplier="digikey", part_no="NEW", note="今回"))
+    w._set_document(doc, None)
+    assert w.tree.select_ref("R1")
+    answers, asked, warned = [], [], []
+    monkeypatch.setattr(OverwriteDialog, "exec", lambda d: asked.append(d.changes) or answers.pop(0))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+
+    def run(pick, before_save=lambda: None):
+        """pick: 上書きする登録の ID(None なら新しく足す)。"""
+        def fake_exec(d):
+            if d.same_kind:
+                assert d.rb_new.isChecked() and d.btn_ok.isEnabled() and d.overwrite() is None
+            if pick:
+                d.rb_over.setChecked(True)
+                assert d.btn_ok.isEnabled() == (len(d.same_kind) == 1)  # 2件以上なら選ぶまで押せない
+                i = [e.id for e in d.same_kind].index(pick)
+                d.lst_same.setCurrentItem(d.lst_same.topLevelItem(i))
+                assert d.btn_ok.text() == "変更点を確認…"
+                d.ed_note.setText("書き直し")
+            d.btn_ok.click()
+            before_save()
+            return d.result() == QDialog.Accepted
+        monkeypatch.setattr(RegisterDialog, "exec", fake_exec)
+        w.register_to_db()
+        return {e.id: e for e in PartsDB(w.db.path, w.db.user_id).entries}
+
+    w.db = PartsDB(tmp_path / "parts_db.json")
+    w.db.entries = [entry("a", part_no="A", url="https://example.com/a", unit_price=5), entry("b", part_no="B")]
+    w.db.save()
+    answers[:] = [0]
+    assert run("a")["a"].order.part_no == "A" and len(asked) == 1  # 確認で「いいえ」: 変えない
+    answers[:] = [1]
+    got = run("a")
+    assert set(got) == {"a", "b"} and got["b"].order.part_no == "B"
+    o = got["a"].order
+    assert (o.supplier, o.part_no, o.note, o.url, o.unit_price) == ("digikey", "NEW", "書き直し", "", None)
+    # 確認の画面には、変わる項目だけが出る(メモは、登録の画面で書き直したもの)
+    assert asked[1] == [("発注先", "未設定", "DigiKey"), ("販売コード", "A", "NEW"), ("単価", "5 円", ""),
+                        ("URL", "https://example.com/a", ""), ("メモ", "", "書き直し")]
+    dlg = OverwriteDialog(entry("a", part_no="A", url="u"), entry("a", part_no="B"))
+    assert [dlg.table.item(r, 2).text() for r in range(2)] == ["B", "(空になります)"]
+    dlg = OverwriteDialog(entry("a", supplier="digikey"), entry("a"))
+    assert dlg.table.item(0, 2).foreground().color().red() > 150  # 発注先が消えるときも赤
+    assert OverwriteDialog(got["a"], got["a"]).table.isHidden()  # 同じ内容なら、登録日だけが変わる
+    assert got["a"].registered > "2026-01-03" and got["b"].registered == old_day  # 登録日は上書きした日
+    assert len(run(None)) == 3 and len(asked) == 2 and not warned  # 新しく足すときは、確認なしで今までどおり
+
+    def other_edit():  # 確かめている間に、ほかの人が書き換えた: 上書きしない
+        db = PartsDB(w.db.path)
+        next(e for e in db.entries if e.id == "b").order.note = "ほかの人"
+        db.save()
+    answers[:] = [1]
+    assert run("b", other_edit)["b"].order.note == "ほかの人" and len(warned) == 1
+
+    # 共有の形: ほかの人の登録に上書きしても、その人のファイルは書かない
+    path = tmp_path / "マイドライブ" / "parts_db.json"
+    other = PartsDB(path, "uB")
+    other.add(entry("x", part_no="X"))
+    other.save()
+    raw = other.my_file.read_bytes()
+    w.db = PartsDB(path, "uA")
+    answers[:] = [1]
+    assert [e.order.part_no for e in run("x").values()] == ["NEW"]
+    assert other.my_file.read_bytes() == raw
+    assert [e.order.part_no for e in PartsDB(path, "uB").entries] == ["NEW"]
+    w._modified = False
+
+
+def test_supplier_change_clears_part_no(tmp_path: Path, monkeypatch):
+    """発注先を秋月電子からほかのお店に変えると、販売コードだけが消える(1.8.0)。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import bom_tree as bt
+    from bomapp.gui.main_window import MainWindow
+    from bomapp.gui.partsdb_dialogs import EntryEditor
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    fp = "Resistor_SMD:R_0603_1608Metric"
+    w = MainWindow()
+    doc = BomDocument(parts=[Part("R1", "10k", fp)], source_pdf="C:/x/main.pdf")
+    w._set_document(doc, None)
+    full = dict(supplier="akizuki", part_no="125103", unit_price=100, url="https://x.example/a",
+                product_name="抵抗", note="メモ")
+
+    def after(col, value, **start):
+        w.doc.set_row_order("R1", OrderInfo(**(full | start)))
+        w._rebuild_lines()
+        assert w.tree.select_ref("R1")
+        item = w.tree.currentItem()
+        item.setData(col, bt.SID_ROLE, value) if col == bt.COL_SUPPLIER else item.setText(col, value)
+        return w.lines[0].order_for("R1")
+    o = after(bt.COL_SUPPLIER, "marutsu")
+    assert (o.supplier, o.part_no) == ("marutsu", "")
+    assert (o.unit_price, o.url, o.product_name, o.note) == (100, full["url"], "抵抗", "メモ")
+    w.undo_stack.undo()
+    o = w.lines[0].order_for("R1")
+    assert (o.supplier, o.part_no) == ("akizuki", "125103")  # Ctrl+Z 1回で両方戻る
+    assert after(bt.COL_SUPPLIER, "").part_no == "125103"  # 未設定にしただけなら残す
+    assert after(bt.COL_SUPPLIER, "marutsu", supplier="").part_no == ""
+    assert after(bt.COL_SUPPLIER, "akizuki", supplier="").part_no == "125103"
+    assert after(bt.COL_SUPPLIER, "marutsu", supplier="digikey", part_no="D-1").part_no == "D-1"  # 秋月以外からは変えない
+    assert after(bt.COL_NOTE, "別", supplier="").part_no == "125103"
+    o = after(bt.COL_URL, "https://www.marutsu.co.jp/pc/i/1/")  # URL から発注先が変わったときも
+    assert (o.supplier, o.part_no) == ("marutsu", "")
+    # 「部品情報の編集」: 発注先を変えると欄が空になる。書き直した販売コードは残す
+    ed = EntryEditor()
+    for typed, want in (("", ""), ("M-1", "M-1")):
+        ed.set_entry(DbEntry(value="10k", footprint=fp, order=OrderInfo(**full)), ["akizuki", "marutsu"])
+        assert ed.edits["part_no"].text() == "125103"
+        if typed:
+            ed.edits["part_no"].setText(typed)
+        ed.cb_supplier.setCurrentIndex(ed.cb_supplier.findData("marutsu"))
+        assert ed.result_entry().order.part_no == want
+    w._modified = False
+
+
+def test_manual_part_count(tmp_path: Path, monkeypatch):
+    """手で追加した部品の部品数を、表で変える(1.8.0)。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    import shiboken6
+    from bomapp.core.merge import merge_documents
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import SyncSession
+    from bomapp.gui import bom_tree as bt
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    fp = "Resistor_SMD:R_0603_1608Metric"
+    w = MainWindow()
+    doc = BomDocument(parts=[Part("R1", "10k", fp), Part("R2", "10k", fp)], source_pdf="C:/x/main.pdf")
+    doc.add_manual("ピンヘッダ", "2.54mm", "コネクタ")
+    path = tmp_path / "a.kiitems"
+
+    def schema():
+        w.doc.save(path, None)
+        return json.loads(path.read_text(encoding="utf-8"))["schema"]
+    w._set_document(doc, None)
+    w.set_grouped_view(True)
+    w._rebuild_lines()
+    assert schema() == "kicad-bom-project/8"  # どれも1個なら、以前の版でも開ける
+    tree, rejected = w.tree, []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: rejected.append(a[2]))  # 入力ミスのお知らせ
+
+    def cell(ref):
+        tree.rebuild()
+        assert tree.select_ref(ref)
+        return tree.currentItem()
+
+    def put(ref, text):
+        item, told = cell(ref), len(rejected)
+        item.setText(bt.COL_COUNT, text)
+        # 入力を確定している途中で一覧を作り直すと、入力中のマスが消えて、アプリが落ちる(実際に落ちた)
+        assert shiboken6.isValid(item)
+        assert len(rejected) == told  # お知らせも、確定が終わってから出す
+        QApplication.processEvents()
+        return cell(ref).text(bt.COL_COUNT)
+    assert not bt.can_edit(tree.indexFromItem(cell("R1"), bt.COL_COUNT))  # 回路図の部品は変えられない
+    assert bt.can_edit(tree.indexFromItem(cell("追加1"), bt.COL_COUNT))
+    assert put("R1", "5") == "2"
+    w.doc.set_row_order("追加1", OrderInfo(stock=3))
+    w._rebuild_lines()
+    assert put("追加1", "4") == "4"
+    item = cell("追加1")
+    assert item.parent().text(0).endswith("(4個)") and "1 個足りません" in item.toolTip(bt.COL_STOCK)
+    assert "/ 6 個" in w.lbl_summary.text() and "未設定 6 個" in w.lbl_summary.text()
+    w._update_detail()
+    assert w.lbl_refs.text() == "追加1(4個)"
+    for bad in ("0", "-1", "abc", "1.5", ""):
+        assert put("追加1", bad) == "4"
+    assert len(rejected) == 5
+    assert schema() == "kicad-bom-project/9"
+    again = BomDocument.load(path)
+    assert again.manual_count("追加1") == 4
+    w.undo_stack.undo()
+    assert cell("追加1").text(bt.COL_COUNT) == "1"
+    w.undo_stack.redo()
+    assert cell("追加1").text(bt.COL_COUNT) == "4"
+
+    # 同じ部品をもう1つ足すと、1行にまとまる。行の部品数を変えると、1つ目に残りを入れる
+    w.doc.add_manual("ピンヘッダ", "2.54mm", "コネクタ")
+    w.doc.set_row_order("追加2", OrderInfo(stock=3))
+    w._rebuild_lines()
+    assert cell("追加2").text(bt.COL_COUNT) == "5"
+    assert put("追加1", "1") == "5" and "2 以上" in rejected[-1]
+    assert put("追加1", "10") == "10"
+    assert [m.count for m in w.doc.manual] == [9, 1]
+    assert w.doc.remove_manual("追加2") and w.doc.manual_count("追加1") == 9
+
+    # 書き出し・統合・共有
+    lines, _ = w.doc.build_lines(True, None)
+    assert sum(l.quantity for l in lines) == 11
+    out = export.to_dict(lines)
+    text = json.dumps(out, ensure_ascii=False)
+    assert '"part_count": 11' in text and '"quantity": 9' in text
+    export.to_csv(lines, tmp_path / "a.csv")
+    row = next(r for r in (tmp_path / "a.csv").read_text(encoding="utf-8-sig").splitlines() if "追加1" in r)
+    assert row.split(",")[4] == "9"
+    assert [m.count for m in merge_documents([again, again]).manual] == [4, 4]
+    a, b = BomDocument.load(path), BomDocument.load(path)
+    sa, sb = SyncSession(path, "uA", "A"), SyncSession(path, "uB", "B")
+    sa.start(a), sb.start(b)
+    a.set_manual_count("追加1", 7)
+    assert sa.record_local(a) == 1
+    sb.poll(b)
+    assert b.manual_count("追加1") == 7
+    w._modified = False
+
+
+def test_sheet_files(tmp_path: Path):
+    """回路図のシートをたどる・一番上の回路図を見つける(KiCad から更新)。"""
+    from bomapp.core.kicad_cli import guess_sch, root_of, sheet_files
+    sub = tmp_path / "sheets"
+    sub.mkdir()
+    top, a, b = tmp_path / "main.kicad_sch", sub / "a.kicad_sch", sub / "b.kicad_sch"
+    top.write_text('(sheet (property "Sheetfile" "sheets/a.kicad_sch") (property "Sheet file" "none.kicad_sch"))')
+    a.write_text('(property "Sheetfile" "b.kicad_sch") (property "Sheetfile" "../main.kicad_sch")')  # 輪になっていても止まる
+    b.write_text("")
+    assert set(sheet_files(top)) == {top, a, b, tmp_path / "none.kicad_sch"}
+    assert guess_sch(tmp_path / "x.pdf") is None
+    (tmp_path / "main.kicad_pro").write_text("{}")
+    assert guess_sch(tmp_path / "x.pdf") == guess_sch(sub / "x.pdf") == top
+    side = tmp_path / "side.kicad_sch"
+    side.write_text("")
+    assert root_of(side) == side  # プロジェクトと関係のない回路図は、そのまま
+    top.write_text('(property "Sheetfile" "side.kicad_sch")')
+    assert root_of(side) == top and root_of(top) == top
+
+
+def test_update_from_kicad(tmp_path: Path, monkeypatch):
+    """「KiCad から更新」と、回路図の保存に気づく帯(1.8.0)。KiCad の代わりに、文字のファイルを使う。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from bomapp.core import kicad_cli, pdf_watch
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    fp = "Resistor_SMD:R_0603_1608Metric"
+
+    def read(path, exclude_mounting_holes=True):
+        return [Part(*line.split("="), fp) for line in Path(path).read_text().split()]
+    exported = []
+
+    def fake_export(cli, src, out):
+        exported.append(src)
+        if "壊" in str(src) or "BAD" in src.read_text():
+            raise kicad_cli.KicadCliError("回路図の読み込みに失敗しました")
+        out.write_text(src.read_text())
+    for m in (mw, pdf_watch, kicad_cli):
+        monkeypatch.setattr(m, "extract_parts_from_pdf", read)
+    monkeypatch.setattr(kicad_cli, "export_pdf", fake_export)
+    monkeypatch.setattr(kicad_cli, "find_cli", lambda: Path("kicad-cli.exe"))
+    pdf, sch = tmp_path / "main.pdf", tmp_path / "main.kicad_sch"
+
+    def save(path, text, ago):
+        path.write_text(text)
+        t = time.time() - ago
+        os.utime(path, (t, t))
+    save(pdf, "R1=1k R2=2k", 1000)
+    save(sch, "R1=1k R2=2k R3=3k", 500)
+    w = mw.MainWindow()
+    monkeypatch.setattr(w, "_show_diff", lambda *a: None)
+    w._set_document(BomDocument(parts=read(pdf), source_pdf=str(pdf)), None)
+    w.doc.set_row_order("R1", OrderInfo(note="メモ"))
+    answers, asked, warned, picks = [], [], [], []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answers.pop(0))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    monkeypatch.setattr(mw, "select_file", lambda p, t, start, *a: picks.append(start) or str(sch))
+
+    def refs():
+        return [r for line in w.lines for r in line.references]
+
+    def look():
+        """5秒ごとの確認1回分。"""
+        cli, pdf_text = Path("x"), str(pdf)
+        w._on_pdfs_checked({pdf_text: pdf_watch.check_pdf(pdf_text, w._pdf_states.get(pdf_text))})
+        link = w.settings.sch_paths.get(pdf_text)
+        w._on_schs_checked({pdf_text: kicad_cli.check_sch(cli, link, pdf_text, w._sch_states.get(pdf_text))}
+                           if link else {})
+        return w.lbl_pdf_bar.text() if not w.pdf_bar.isHidden() else ""
+    assert look() == ""  # 回路図を選ぶまでは、何も知らせない
+
+    # 初めて: 説明を出し、キャンセルなら選ぶ画面を出さない
+    told, press = [], ["キャンセル"]
+
+    def fake_exec(box):
+        told.append(box.text() + box.informativeText())
+        next(b for b in box.buttons() if b.text() == press[0]).click()
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    w.update_from_kicad()
+    assert not picks and "main.pdf" in told[0] and ".kicad_sch" in told[0]
+    press[0] = "回路図を選ぶ…"
+    # 回路図を選び、上書きの前に確かめる。「いいえ」なら何も変えない
+    answers[:] = [QMessageBox.No]
+    w.update_from_kicad()
+    assert picks == [str(sch)] and "増える部品 1 個" in asked[0]
+    assert pdf.read_text() == "R1=1k R2=2k" and refs() == ["R1", "R2"] and not w.settings.sch_paths
+    answers[:] = [QMessageBox.Yes]
+    w.update_from_kicad()
+    assert pdf.read_text() == sch.read_text() and refs() == ["R1", "R2", "R3"]
+    assert w.doc.rows["R1"]["note"] == "メモ" and look() == ""
+    assert mw.Settings.load().sch_paths == {str(pdf): str(sch)}
+    w.undo_stack.undo()
+    assert refs() == ["R1", "R2"] and look() == ""  # 戻しても、同じ内容をまた知らせない
+    w.undo_stack.redo()
+
+    # 保存に気づく: 部品が変わったときだけ
+    save(pdf, "R1=1k R2=2k R3=3k", 400)
+    save(sch, "R1=1k R2=2k  R3=3k", 300)
+    assert look() == ""  # 配線だけの変更
+    n = len(exported)
+    assert look() == "" and len(exported) == n  # 保存されていなければ、作り直さない
+    save(sch, "R1=1k R2=9k", 0)
+    assert look() == "" and len(exported) == n  # 保存した直後は、書き終わるのを待つ
+    save(sch, "R1=1k R2=9k", 200)
+    text = look()
+    assert "KiCad の回路図が保存されました" in text and "消えた部品 1 個" in text and "変わった部品 1 個" in text
+    assert pdf.read_text() == "R1=1k R2=2k R3=3k"  # 気づいただけでは、PDFは変えない
+    w._pdf_bar_later()
+    assert look() == ""
+    save(sch, "R1=1k R2=8k", 100)
+    assert look()
+    w._pdf_bar_update()  # 2回目からは、選ぶ画面も確認も出さない
+    assert len(told) == 3  # キャンセル・「いいえ」・紐づけたとき。そのあとは出さない
+    assert len(picks) == 2 and len(asked) == 2 and pdf.read_text() == "R1=1k R2=8k" and look() == ""
+
+    # 読めない回路図: PDFも部品リストも変えない
+    save(sch, "BAD", -5)
+    assert look() == ""
+    w.update_from_kicad()
+    assert len(warned) == 1 and "読み込みに失敗" in warned[0] and pdf.read_text() == "R1=1k R2=8k"
+    monkeypatch.setattr(mw.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(PermissionError("使用中")))
+    save(sch, "R1=5k", 0)
+    w.update_from_kicad()
+    assert "書き込めませんでした" in warned[1] and refs() == ["R1", "R2"]  # PDFを開いている
     w._modified = False
 
 
@@ -1684,7 +2447,7 @@ def test_db_update_shared(tmp_path: Path):
 
 
 def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
-    """「部品データベースを開く」の「部品情報の編集」: 保存・変更内容を破棄・おかしな入力・保存せずに閉じる。"""
+    """「部品ライブラリを開く」の「部品情報の編集」: 保存・変更内容を破棄・おかしな入力・保存せずに閉じる。"""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -1795,11 +2558,175 @@ def test_edit_db_entry_dialog(tmp_path: Path, monkeypatch):
     assert pick.btn_edit.isHidden() and pick.btn_save.isHidden()
 
 
+def test_start_guide(tmp_path: Path, monkeypatch):
+    """「ヘルプ → ソフトを初めて使う人へ」(1.8.0): いちばん上。文の中のボタンの名前は、画面と同じ。"""
+    import re
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from PySide6.QtCore import QUrl
+    from bomapp.gui import help_dialog, main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda s: None)
+    w = mw.MainWindow()
+    menu = w.menuBar().actions()[-1].menu().actions()
+    assert [a.text() for a in menu[:2]] == ["ソフトを初めて使う人へ", "使い方"]
+    menu[0].trigger()
+    guide = w._start_guide
+    text = guide.text.toPlainText()
+    for name in (w.btn_input_url.text(), w.btn_register.text(), w.btn_pick.text(), w.act_db_edit.iconText(),
+                 w.act_db_fill.iconText(), w.search_buttons["akizuki"].text()):
+        assert f"「{name}」" in text, name
+    links = re.findall(r'href="([^"]+)"', help_dialog.START_HTML)
+    assert links == ["kiitems:kicad", "kiitems:help"]
+    for link in links:
+        guide.text.anchorClicked.emit(QUrl(link))
+    assert w._kicad_guide.isVisible() and w._help.isVisible()
+    opened = []
+    monkeypatch.setattr(help_dialog.QDesktopServices, "openUrl", lambda u: opened.append(u.toString()))
+    w._help.text.anchorClicked.emit(QUrl("https://example.com/"))  # ふつうのリンクはブラウザで
+    assert opened == ["https://example.com/"]
+    w._modified = False
+    w.close()
+
+
+def test_start_guide_on_first_run(tmp_path: Path, monkeypatch):
+    """初めて起動したとき、部品ライブラリの案内のあとに「ソフトを初めて使う人へ」を出す(1.8.0)。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.core.config import Settings
+    from bomapp.gui import main_window as mw
+    order = []
+    monkeypatch.setattr(mw.MainWindow, "_check_db", lambda s, *a, **k: True)
+    monkeypatch.setattr(mw.MainWindow, "setup_db", lambda s, first_run=False: order.append(
+        getattr(s, "_start_guide", None) is None))
+
+    def start():
+        w = mw.MainWindow()
+        w._real_first_run()
+        return w, getattr(w, "_start_guide", None)
+
+    def close(w):
+        w._modified = False
+        w.close()
+    w, guide = start()
+    assert order == [True] and guide.isVisible() and not guide.cb_hide.isChecked()  # 案内が先
+    close(w)
+    w, guide = start()  # チェックを入れるまでは、次も出す。部品ライブラリの案内は1回だけ
+    assert order == [True] and guide.isVisible()
+    guide.cb_hide.click()
+    assert Settings.load().show_start_guide is False
+    close(w)
+    w, guide = start()
+    assert guide is None
+    w.act_start.trigger()  # メニューからは、いつでも開ける。チェックを外すと、また起動時に出る
+    assert w._start_guide.cb_hide.isChecked()
+    w._start_guide.cb_hide.click()
+    assert Settings.load().show_start_guide is True
+    close(w)
+    # 以前の版から使っている人には出さない
+    s = Settings()
+    s.db_setup_asked = True
+    s.save()
+    data = json.loads(Settings.path().read_text(encoding="utf-8"))
+    del data["show_start_guide"]
+    Settings.path().write_text(json.dumps(data), encoding="utf-8")
+    w, guide = start()
+    assert guide is None
+    close(w)
+
+
+def test_db_window_place_buttons(tmp_path: Path, monkeypatch):
+    """部品ライブラリの画面の右上の「場所を設定」「フォルダを開く」(1.8.0)。メニューからは外した。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app"))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.gui import main_window as mw
+    monkeypatch.setattr(mw.MainWindow, "_first_run", lambda s: None)
+    w = mw.MainWindow()
+    menus = {a.text()[:2]: [x.text() for x in a.menu().actions()] for a in w.menuBar().actions()}
+    i = menus["ツー"].index("複数の部品リストを統合…")
+    assert menus["ツー"][i + 1] == "部品ライブラリを開く…"
+    assert not any("部品ライブラリ" in x for x in menus["設定"])
+    a, b = PartsDB(tmp_path / "a.json"), PartsDB(tmp_path / "b.json")
+    for db, value in ((a, "1k"), (b, "2k")):
+        db.entries = [DbEntry(value=value, footprint="x")]
+        db.save()
+    w.db = a
+    seen, folders = [], []
+    monkeypatch.setattr(mw.QDesktopServices, "openUrl", lambda u: folders.append(Path(u.toLocalFile())))
+    monkeypatch.setattr(w, "setup_db", lambda *x: setattr(w, "db", b))
+
+    def run(d):
+        place, folder = d.place_buttons
+        seen.append(d.db.entries[0].value)
+        folder.click()
+        d.btn_edit.click()
+        assert not place.isEnabled() and not folder.isEnabled()  # 編集中は押せない
+        d._end_edit()
+        if len(seen) == 1:
+            place.click()
+            return d.result()
+        return 0
+    monkeypatch.setattr(mw.PickFromDbDialog, "exec", run)
+    w.act_db_edit.trigger()
+    assert seen == ["1k", "2k"] and folders == [tmp_path, tmp_path]  # 場所を変えたら、新しいほうを開き直す
+    assert not mw.PickFromDbDialog(a, "", "R1", lambda e: True).place_buttons  # 部品に入れる画面には出さない
+    w._modified = False
+    w.close()
+
+
+def test_db_list_columns(tmp_path: Path, monkeypatch):
+    """部品DBの一覧(1.8.0): 名前の代わりに商品名、単価の右にメモ。商品名が空なら書き換えた名前。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
+    from bomapp.gui import partsdb_dialogs
+    from bomapp.gui.partsdb_dialogs import PickFromDbDialog, RegisterDialog
+    from bomapp.gui.theme import brush
+    fp = "Resistor_SMD:R_0603_1608Metric"
+    db = PartsDB(tmp_path / "db.json")
+    db.entries = [
+        DbEntry(value="1k", footprint=fp, order=OrderInfo(name="別名", product_name="チップ抵抗", note="予備")),
+        DbEntry(value="2k", footprint=fp, order=OrderInfo(name="昔のタイトル")),
+        DbEntry(value="3k", footprint=fp, order=OrderInfo(name="3k")),
+    ]
+    d = PickFromDbDialog(db, "", "", lambda e: True, None, manage=True)
+    rows = {it.text(0): it for _, items in d._groups.values() for it in items}
+    assert d.COLS[2:8] == ["商品名", "発注先", "販売コード", "単価", "メモ", "登録日"]
+    assert [rows[v].text(2) for v in ("1k", "2k", "3k")] == ["チップ抵抗", "昔のタイトル", ""]
+    assert rows["2k"].foreground(2).color() == brush("name_only").color() != rows["1k"].foreground(2).color()
+    assert rows["1k"].text(6) == rows["1k"].toolTip(6) == "予備" and rows["1k"].text(7)
+    # 「URLを開く」: ホームページのURLがある登録だけ押せる。編集中と、部品に入れる画面では出さない
+    opened = []
+    monkeypatch.setattr(partsdb_dialogs.QDesktopServices, "openUrl", lambda u: opened.append(u.toString()))
+    db.entries[0].order.url, db.entries[1].order.url = "https://example.com/a?b=1", "file:///C:/x.exe"
+    d = PickFromDbDialog(db, "", "", lambda e: True, None, manage=True, save=lambda e: True)
+    rows = {it.text(0): it for _, items in d._groups.values() for it in items}
+    can = []
+    for v in ("1k", "2k", "3k"):
+        d.list.setCurrentItem(rows[v])
+        can.append(d.btn_url.isEnabled())
+        d.btn_url.click()
+    assert can == [True, False, False] and opened == ["https://example.com/a?b=1"]
+    d.btn_edit.click()
+    assert d.btn_url.isHidden()
+    d.btn_discard.click()
+    assert not d.btn_url.isHidden()
+    assert PickFromDbDialog(db, "", "R1", lambda e: True, None).btn_url.isHidden()
+    r = RegisterDialog(db.entries[0], "R1", db.entries[:2], "db.json")
+    lst = r.findChild(widgets.QTreeWidget)
+    assert [lst.topLevelItem(i).text(0) for i in range(2)] == ["チップ抵抗", "昔のタイトル"]
+    assert lst.topLevelItem(0).text(4) == "予備"
+
+
 def test_db_kinds(tmp_path: Path, monkeypatch):
-    """部品データベースを種類ごとに出す: 種類の決め方・見出し・折りたたみ・絞り込み・種類の編集。"""
+    """部品ライブラリを種類ごとに出す: 種類の決め方・見出し・折りたたみ・絞り込み・種類の編集。"""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import Qt
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     from bomapp.gui.partsdb_dialogs import PickFromDbDialog, SAME_HEAD
@@ -1836,6 +2763,17 @@ def test_db_kinds(tmp_path: Path, monkeypatch):
     QTest.keyClick(d.list, Qt.Key_Down)
     QTest.keyClick(d.list, Qt.Key_Down)                # 見出しはとばす
     assert d.selected_entry().id == "c"
+
+    def send(kind, buttons):  # 見出しをすばやく続けて押す(2回に1回はダブルクリックとして届く)
+        vp, p = d.list.viewport(), d.list.visualItemRect(list(d._groups.values())[0][0]).center()
+        app.sendEvent(vp, QMouseEvent(kind, QPointF(p), QPointF(vp.mapToGlobal(p)), Qt.LeftButton,
+                                      buttons, Qt.NoModifier))
+    states = []
+    for k in range(4):
+        send(QEvent.MouseButtonDblClick if k % 2 else QEvent.MouseButtonPress, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, Qt.NoButton)
+        states.append(list(d._groups.values())[0][1][0].isHidden())
+    assert states == [True, False, True, False]
 
     def click(i):
         rect = d.list.visualItemRect(list(d._groups.values())[i][0])
@@ -1883,7 +2821,7 @@ def test_db_kinds(tmp_path: Path, monkeypatch):
 
 
 def test_fill_from_db_kind(tmp_path: Path, monkeypatch):
-    """「データベースから部品を登録する」は、選んでいる部品の種類を渡す。"""
+    """「ライブラリから部品情報を入力」は、選んでいる部品の種類を渡す。"""
     monkeypatch.setenv("APPDATA", str(tmp_path))
     widgets = pytest.importorskip("PySide6.QtWidgets")
     widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])
@@ -1906,6 +2844,209 @@ def test_fill_from_db_kind(tmp_path: Path, monkeypatch):
         w.tree.select_ref(ref)
         w.fill_from_db()
     assert seen == ["抵抗", "ユニット部品(IC・モジュール)"]
+    w._modified = False
+
+
+def test_fill_all_from_db(tmp_path: Path, monkeypatch):
+    """「部品リストを部品ライブラリから一括で反映する」(1.8.0)。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])  # noqa: F841
+    from bomapp.core.partsdb import DbEntry
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    box = widgets.QMessageBox
+    fp = "Resistor_SMD:R_0603_1608Metric"
+    parts = [Part(r, v, fp) for r, v in (("R1", "1k"), ("R2", "1k"), ("R3", "2k"), ("R4", "3k"), ("R5", "4k"),
+                                         ("R6", "1k"), ("R7", "1k"))]
+    parts.append(Part("R8", "1k", "Resistor_SMD:R_0805_2012Metric"))  # 値が同じでも、フットプリントが違う
+    w = mw.MainWindow()
+    w._set_document(BomDocument(parts=parts, source_pdf="C:/x/m.pdf"), None)
+    monkeypatch.setattr(w, "_ensure_db", lambda: True)
+    monkeypatch.setattr(w, "_reload_db", lambda: None)
+    w.db = PartsDB(tmp_path / "db.json")
+
+    def reg(value, day, **order):
+        return w.db.add(DbEntry(value=value, footprint=fp, size="1608", order=OrderInfo(**order),
+                                registered=f"2026-12-{day:02d}T10:00:00"))
+    told, answers, opened, picks = [], [], [], []
+    monkeypatch.setattr(box, "information", lambda *a, **k: told.append(a[2]))
+    monkeypatch.setattr(w, "_ask_replace_filled", lambda t, refs: opened.append(refs) or answers.pop(0))
+
+    def fake_exec(dlg):
+        action = picks.pop(0)
+        opened.append((dlg.windowTitle()[-6:], [e.order.part_no for e in dlg.entries], dlg.entry().order.part_no))
+        if isinstance(action, int) and action >= 0:
+            dlg.list.setCurrentItem(dlg.list.topLevelItem(action))
+            return 1
+        return dlg.SKIP if action == "skip" else 0
+    monkeypatch.setattr(mw.ChooseEntryDialog, "exec", fake_exec)
+
+    def nos():
+        return {r: line.order_for(r).part_no for line in w.lines for r in line.references
+                if line.order_for(r).part_no}
+    w.fill_all_from_db()
+    assert "ありません" in told.pop()  # 登録がない
+
+    reg("1k", 1, supplier="akizuki", part_no="A1", url="u1", name="抵抗1k")
+    reg("2k", 1, supplier="akizuki", part_no="B1")
+    reg("2k", 2, supplier="sengoku", part_no="B2")
+    reg("2k", 3, supplier="akizuki", part_no="B1")  # 中身が同じ登録は、新しいほうだけ候補にする
+    reg("3k", 1, supplier="akizuki", part_no="C1")
+    reg("3k", 2, supplier="digikey", part_no="C2")
+    reg("4k", 1)                                    # 発注の内容が空の登録は使わない
+    w.apply_row_orders({"R1": OrderInfo(need=5, stock=2, name="自分の名前").to_dict(),
+                        "R6": OrderInfo(supplier="marutsu", part_no="自分").to_dict(),
+                        "R7": OrderInfo(note="手で書いたメモ").to_dict()})
+    first = nos()
+    # やめたら、先に選んだものも入れない
+    answers[:], picks[:] = [False], [1, -1]
+    w.fill_all_from_db()
+    assert nos() == first and not told and w.undo_stack.count() == 0
+    assert opened[0] == ["R6", "R7"] and len(opened) == 3
+    assert opened[1][1:] == (["B1", "B2"], "B1") and opened[2][1:] == (["C2", "C1"], "C2")
+    # 「そのまま残す」: 手で入れた内容は変えない。「この部品には入れない」は飛ばす
+    answers[:], picks[:] = [False], [1, "skip"]
+    w.fill_all_from_db()
+    assert nos() == {"R1": "A1", "R2": "A1", "R3": "B2", "R6": "自分"}
+    o = w.tree._line_by_ref["R1"].order_for("R1")
+    assert (o.need, o.stock, o.url) == (5, 2, "u1") and o.name == "自分の名前"
+    assert w.tree._line_by_ref["R2"].order_for("R2").name == "抵抗1k"
+    assert w.tree._line_by_ref["R7"].order_for("R7").note == "手で書いたメモ"
+    text = told.pop()
+    assert "3 個の部品に" in text and "R4" in text and "R6, R7" in text and "R5, R8" in text
+    w.undo_stack.undo()  # 1回で全部戻る
+    assert nos() == first and w.tree._line_by_ref["R1"].order_for("R1").name == "自分の名前"
+    w.undo_stack.redo()
+    # 「置き換える」。もう入っている R1〜R3 は、聞かない・変えない
+    answers[:], picks[:] = [True], [0]
+    opened.clear()
+    w.fill_all_from_db()
+    assert len(opened) == 2 and nos() == {"R1": "A1", "R2": "A1", "R3": "B2", "R4": "C2", "R6": "A1", "R7": "A1"}
+    told.clear()
+    w.fill_all_from_db()
+    assert "新しく入れる内容はありません" in told[0]
+    # 手で追加した部品は、サイズも同じ登録だけ
+    m = BomLine(value="電池", footprint="", references=["X1"], size="単3", manual=True)
+    for size in ("単3", "単4"):
+        w.db.add(DbEntry(value="電池", size=size, order=OrderInfo(supplier="akizuki", part_no=size)))
+    assert [e.order.part_no for e in w.db.candidates(m)] == ["単3"]
+    w._modified = False
+
+
+def test_check_urls(monkeypatch):
+    """単価の確認: 変わった・なくなった・読めないを分ける。DigiKey は、数量ごとの単価のどれかと同じなら変わっていない。"""
+    import urllib.error
+    from bomapp.core import akizuki, price_check as pc
+    from bomapp.core.digikey import DigiKeyProduct, PriceBreak
+    url = "https://akizukidenshi.com/catalog/g/g10000{}/"
+
+    def fail(error):
+        def opener(*a, **k):
+            raise error
+        return opener
+    monkeypatch.setattr(akizuki.urllib.request, "urlopen", fail(urllib.error.HTTPError("u", 404, "x", {}, None)))
+    assert pc.check_url(url.format(1), None).status == pc.GONE
+    monkeypatch.setattr(akizuki.urllib.request, "urlopen", fail(OSError("通信できない")))
+    r = pc.check_url(url.format(1), None)
+    assert r.status == pc.ERROR and not r.changed(10)
+
+    class Client:
+        configured = True
+
+        def product_details(self, number):
+            return DigiKeyProduct(unit_price=15, prices=[PriceBreak(1, 15), PriceBreak(100, 3.2)])
+    dk = "https://www.digikey.jp/ja/products/detail/yageo/RC0603FR-0710KL/727133"
+    r = pc.check_url(dk, Client())
+    assert not r.changed(3.2) and not r.changed(15) and r.changed(14) and r.changed(None)
+    assert pc.can_check(dk, Client()) and not pc.can_check(dk, None) and not pc.can_check("https://x.jp/", Client())
+    done = []
+    out = pc.check_urls([dk, "b", "c"], Client(), done.append, lambda: len(done) >= 1, interval=0)
+    assert list(out) == [dk]  # やめたら、次は読まない
+
+
+def test_templates(tmp_path: Path, monkeypatch):
+    """部品リストのテンプレート(1.8.0): 登録・上書き・作成・単価の確認。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app"))
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication(["t", "-platform", "offscreen"])  # noqa: F841
+    from bomapp.core import price_check, templates
+    from bomapp.core.project import BomDocument
+    from bomapp.gui import main_window as mw
+    team = tmp_path / "team"
+    team.mkdir()
+    pdf = tmp_path / "main.pdf"
+    pdf.write_text("x")
+    url = "https://akizukidenshi.com/catalog/g/g10000{}/"
+    parts = [Part(r, v, "Resistor_SMD:R_0603_1608Metric") for r, v in
+             (("R1", "1k"), ("R2", "1k"), ("R3", "2k"), ("R4", "3k"), ("R5", "4k"), ("J1", "x"))]
+    w = mw.MainWindow()
+    w.settings.team_dir, w.settings.user_name = str(team), "名前"
+    w._set_document(BomDocument(parts=parts, source_pdf=str(pdf)), None)
+    m = w.doc.add_manual("ねじ", "M3", "その他")
+    w.doc.set_manual_count(m.ref, 8)
+    w.doc.hide(["J1"])
+    w._rebuild_lines()
+
+    def order(n, price, **k):
+        return OrderInfo(supplier="akizuki", part_no=f"P{n}", url=url.format(n), unit_price=price, note=f"メモ{n}",
+                         need=5, stock=2, out_of_stock=True, **k).to_dict()
+    w.apply_row_orders({"R1": order(1, 10), "R2": order(1, 10), "R3": order(2, 20), "R4": order(3, 30),
+                        "R5": order(4, 40), m.ref: OrderInfo(supplier="x", url="https://example.com/").to_dict()})
+    before = json.dumps(w.doc.to_dict(None)["rows"])
+    names, questions, answers = ["基板A", "基板A", "基板A"], [], [widgets.QMessageBox.No, widgets.QMessageBox.Yes]
+    monkeypatch.setattr(mw.QInputDialog, "getText", lambda *a, **k: (names.pop(0), True))
+    monkeypatch.setattr(widgets.QMessageBox, "question", lambda *a, **k: questions.append(a[2]) or answers.pop(0))
+    w.register_template()
+    w.register_template()  # 同じ名前: 「いいえ」なら変えない
+    w.apply_row_orders({"R3": order(2, 21)})
+    w.register_template()  # 「はい」なら上書き
+    assert len(questions) == 2 and json.dumps(w.doc.to_dict(None)["rows"]) != before
+    t, = templates.list_templates(str(team))
+    assert (t.name, t.user, t.shared, t.part_count) == ("基板A", "名前", True, 6)
+    text = t.path.read_text(encoding="utf-8")
+    assert t.path.parent == team / "templates" and "overview" not in text and '"need": 5' not in text
+    assert w.doc.manual_count(m.ref) == 8 and w.doc.rows["R1"]["need"] == 5  # もとの部品リストは変えない
+    assert templates.list_templates("")[0:] == []  # 共有していなければ、チームのものは出ない
+    with pytest.raises(OSError):
+        templates.save_dir(str(tmp_path / "ない"))
+    (team / "templates" / "broken.json").write_text("{")
+    (team / "templates" / "other.json").write_text('{"schema": "x"}')
+    assert len(templates.list_templates(str(team))) == 1
+
+    # 作る: 在庫・必要数・部品数は空。単価は、選んだものだけを変える
+    prices = {url.format(1): price_check.PriceResult("ok", 12), url.format(2): price_check.PriceResult("ok", 21),
+              url.format(3): price_check.PriceResult("gone"), url.format(4): price_check.PriceResult("ok", 44)}
+    read = []
+    monkeypatch.setattr(price_check, "INTERVAL", 0)
+    monkeypatch.setattr(price_check.time, "sleep", lambda s: None)
+    monkeypatch.setattr(price_check, "check_url", lambda u, c: read.append(u) or prices[u])
+    monkeypatch.setattr(mw.TemplateDialog, "exec", lambda d: 1)
+    seen = []
+
+    def price_exec(d):
+        seen.append(d)
+        assert [(r.refs, r.old, r.new) for r in d.changed] == [(["R1", "R2"], 10, 12), (["R5"], 40, 44)]
+        assert d.gone_list.topLevelItem(0).text(0) == "R4"
+        d.list.topLevelItem(1).setCheckState(0, mw.Qt.Unchecked)
+        return 1
+    monkeypatch.setattr(mw.PriceDialog, "exec", price_exec)
+    monkeypatch.setattr(w, "maybe_save", lambda: True)
+    w.new_from_template()
+    assert len(seen) == 1 and sorted(read) == sorted(prices)  # 同じ URL は1回だけ
+    o = {r: line.order_for(r) for line in w.lines for r in line.references}
+    assert {r: x.unit_price for r, x in o.items()} == {"R1": 12, "R2": 12, "R3": 21, "R4": 30, "R5": 40, m.ref: None}
+    assert all(x.need is None and x.stock is None and not x.out_of_stock for x in o.values())
+    assert o["R1"].note == "メモ1" and w.doc.hidden == ["J1"] and w.doc.manual_count(m.ref) == 1
+    assert w.doc.path == "" and w.doc.display_name == "基板A" and w._modified and w.doc.source_pdf == str(pdf)
+    w.undo_stack.undo()
+    assert w.tree._line_by_ref["R1"].order_for("R1").unit_price == 10
+    pdf.unlink()  # ほかのパソコン: 回路図PDFがない
+    assert t.load().sources[0].pdf == ""
+    answers.append(widgets.QMessageBox.Yes)
+    d = mw.TemplateDialog([t], w._delete_template)
+    d._delete()
+    assert not t.path.exists() and not d.btn_ok.isEnabled()
     w._modified = False
 
 

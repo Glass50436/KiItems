@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from ..core.suppliers import (
     supplier_name, supplier_id_from_name, DEFAULT_SUPPLIER_IDS, REQUIRED_SUPPLIER_IDS,
 )
+from .theme import set_style
 
 
 class SupplierListDialog(QDialog):
@@ -55,7 +56,7 @@ class SupplierListDialog(QDialog):
         hint = QLabel("削除しても、すでに登録した部品の発注先は消えません。\n"
                       "秋月電子と DigiKey は削除できません。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666; font-size: 11px;")
+        set_style(hint, "color: @hint; font-size: 11px;")
         lay.addWidget(hint)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

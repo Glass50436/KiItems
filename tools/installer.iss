@@ -70,7 +70,7 @@ Filename: "{app}\{#AppExe}"; Description: "KiItems を起動する"; Flags: nowa
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdate
 
 [UninstallDelete]
-; 部品リスト・設定・部品データベースは別の場所にあるので、消えない
+; 部品リスト・設定・部品ライブラリは別の場所にあるので、消えない
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\licenses"
 Type: files; Name: "{app}\{#AppExe}"

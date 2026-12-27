@@ -1,4 +1,4 @@
-"""設定 → 非表示にした部品。確認して、表示に戻せる。"""
+"""ツール → 非表示にした部品。確認して、表示に戻せる。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.grouping import natural_key
+from .theme import set_style
 
 
 class HiddenPartsDialog(QDialog):
@@ -41,8 +42,7 @@ class HiddenPartsDialog(QDialog):
                                 "一覧の部品を右クリックして「この部品を非表示にする」を選ぶと、\n"
                                 "ここに表示されます。")
         self.lbl_empty.setAlignment(Qt.AlignCenter)
-        self.lbl_empty.setStyleSheet(
-            "QLabel { color: #6B7280; background: #FFFFFF; border: 1px solid #C7CBD1; }")
+        set_style(self.lbl_empty, "QLabel { color: @sub; background: @base; border: 1px solid @border; }")
         self.stack = QStackedWidget()
         self.stack.addWidget(self.list)
         self.stack.addWidget(self.lbl_empty)

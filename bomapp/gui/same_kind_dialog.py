@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from ..core.grouping import natural_key
 from ..core.models import BomLine, PARTNO_SUPPLIER
 from ..core.suppliers import supplier_name
+from .theme import set_style
 
 COLUMNS = ["リファレンス", "名前", "サイズ", "発注先", "販売コード", "単価", "商品名", "メモ"]
 
@@ -72,7 +73,7 @@ class SameKindWindow(QDialog):
         lay.addWidget(self.list, 1)
 
         note = QLabel("太字: メインウィンドウでいま選んでいる行のパーツ")
-        note.setStyleSheet("color: #6B7280;")
+        set_style(note, "color: @sub;")
         btns = QHBoxLayout()
         btns.addWidget(note)
         btns.addStretch(1)

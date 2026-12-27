@@ -15,11 +15,11 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .appdirs import is_cloud_path
-from .manual_parts import ManualPart, REF_PREFIX
+from .manual_parts import REF_PREFIX
 from .project import BomDocument, PdfSource
 from .sync import SyncSession
 
@@ -124,7 +124,7 @@ def merge_documents(docs: list[BomDocument], skip: set[BoardRef] | None = None,
             for m in doc.manual:
                 number += 1
                 refs[m.ref] = f"{REF_PREFIX}{number}"
-                out.manual.append(ManualPart(refs[m.ref], m.name, m.size, m.category))
+                out.manual.append(replace(m, ref=refs[m.ref]))
         for ref, order in _orders(doc).items():
             if ref in refs:
                 out.set_row_order(refs[ref], order)

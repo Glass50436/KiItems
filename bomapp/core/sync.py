@@ -38,7 +38,7 @@ import copy
 import json
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -67,7 +67,7 @@ def doc_state(doc: BomDocument) -> dict:
         "sources": [_source_dict(s) for s in doc.sources],
         "rows": {r: dict(v) for r, v in doc.rows.items()},
         "hidden": sorted(set(doc.hidden)),
-        "manual": {m.ref: asdict(m) for m in doc.manual},
+        "manual": {m.ref: m.to_dict() for m in doc.manual},
     }
 
 
@@ -241,8 +241,7 @@ class SyncSession:
             doc.remove_manual(ref)
             v = op.get("v")
             if isinstance(v, dict):
-                doc.manual.append(ManualPart(**{k: str(v.get(k, "")) for k in
-                                                ("ref", "name", "size", "category")}))
+                doc.manual.append(ManualPart.from_dict(v))
         elif kind == "sources":
             doc.sources = [_source_from(d) for d in op.get("v") or [] if isinstance(d, dict)]
         else:

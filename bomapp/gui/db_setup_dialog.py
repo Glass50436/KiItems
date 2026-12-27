@@ -1,7 +1,7 @@
-"""部品データベースの場所を決める画面(「設定 → 部品データベースの場所を設定」と、初めて起動したとき)。
+"""部品ライブラリの場所を決める画面(部品ライブラリの画面の「場所を設定」と、初めて起動したとき)。
 
-アプリを入れたばかりの人は、部品データベースの場所が決まっていない(ユーザーの要望)。
-ここで、Google ドライブにあるチームの部品データベースに参加するか、このパソコンだけで使うかを選ぶ。
+アプリを入れたばかりの人は、部品ライブラリの場所が決まっていない(ユーザーの要望)。
+ここで、Google ドライブにあるチームの部品ライブラリに参加するか、このパソコンだけで使うかを選ぶ。
 選んだ結果は choice()(JOIN / LOCAL / FILE / LATER)。実際の設定はメインウィンドウが行う。
 """
 
@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
+from .theme import set_style
 
 JOIN, LOCAL, FILE, LATER = "join", "local", "file", "later"
 
 GUIDE = (
-    "<b>部品データベース</b>は、よく使う部品の発注先・販売コード・単価などを登録しておく場所です"
-    "(「この部品をデータベースに登録する」「データベースから部品を登録する」で使います)。<br><br>"
-    "チームで使うときは、<b>Google ドライブの共有フォルダにある部品データベースに参加</b>すると、"
+    "<b>部品ライブラリ</b>は、よく使う部品の発注先・販売コード・単価などを登録しておく場所です"
+    "(「この部品をライブラリに登録する」「ライブラリから部品情報を入力」で使います)。<br><br>"
+    "チームで使うときは、<b>Google ドライブの共有フォルダにある部品ライブラリに参加</b>すると、"
     "メンバーが登録した部品を使えます(Google ドライブ(パソコン版)が必要です)。"
 )
 
@@ -24,7 +25,7 @@ class DbSetupDialog(QDialog):
     def __init__(self, current: str = "", first_run: bool = False, parent=None):
         super().__init__(parent)
         self._choice = LATER
-        self.setWindowTitle("部品データベースの場所")
+        self.setWindowTitle("部品ライブラリの場所")
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.resize(560, 0)
         lay = QVBoxLayout(self)
@@ -36,7 +37,7 @@ class DbSetupDialog(QDialog):
         lay.addWidget(guide)
         now = QLabel(f"いまの場所: {current}" if current else "いまの場所: まだ決まっていません")
         now.setWordWrap(True)
-        now.setStyleSheet("color: #555;")
+        set_style(now, "color: @hint;")
         lay.addWidget(now)
 
         def button(text: str, tip: str, choice: str, primary: bool = False):
@@ -51,15 +52,15 @@ class DbSetupDialog(QDialog):
             b.clicked.connect(lambda: self._done(choice))
             lay.addWidget(b)
 
-        button("Google ドライブの部品データベースに参加する…",
+        button("Google ドライブの部品ライブラリに参加する…",
                "チームの共有フォルダ(例: G:\\共有ドライブ\\チーム名\\KiItems)を選びます。\n"
-               "そこに部品データベースがなければ、新しく作ります。発注先の一覧もチームで共有します",
+               "そこに部品ライブラリがなければ、新しく作ります。発注先の一覧もチームで共有します",
                JOIN, primary=True)
         button("このパソコンだけで使う",
-               "部品データベースを、このパソコンの %APPDATA%\\KiItems に作ります(ほかの人とは共有しません)",
+               "部品ライブラリを、このパソコンの %APPDATA%\\KiItems に作ります(ほかの人とは共有しません)",
                LOCAL)
-        button("部品データベースのファイルを直接選ぶ…",
-               "部品データベースのファイル(parts_db.json)を選びます。\n"
+        button("部品ライブラリのファイルを直接選ぶ…",
+               "部品ライブラリのファイル(parts_db.json)を選びます。\n"
                "フォルダにまだなければ、そこに作ります(いまの登録も写します)", FILE)
         later = QPushButton("あとで決める")
         later.clicked.connect(lambda: self._done(LATER))

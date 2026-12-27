@@ -96,7 +96,7 @@ def _text_width(text: str) -> int:
 
 def _kind_counts(lines: list[BomLine]) -> dict[str, int]:
     """リファレンス → 同じ種類の部品の数(まとめ直す前の行で数える)。"""
-    return {r: len(l.references) for l in lines for r in l.references}
+    return {r: l.quantity for l in lines for r in l.references}
 
 
 def _part_row(category: str, ref: str, line: BomLine, counts: dict[str, int]) -> list:
@@ -242,7 +242,7 @@ def to_xlsx(lines: list[BomLine], path: str | Path, title: str = "",
     header(ws, PART_HEADERS[1:], [12, 28, 9, 7, 7, 7, 36, 22, 10, 16, 9, 30, 40, 20, 9])
     url_col_all = PART_HEADERS.index("URL")  # 分類の列を除くので、1から数えた列番号と同じ
     for cat, rows in rows_by_category(lines).items():
-        ws.append([f"{cat}({len(rows)}個)"])
+        ws.append([f"{cat}({sum(l.count_of([r]) for r, l in rows)}個)"])
         for c in ws[ws.max_row][:len(PART_HEADERS) - 1]:
             c.fill = cat_fill
         ws.cell(row=ws.max_row, column=1).font = bold

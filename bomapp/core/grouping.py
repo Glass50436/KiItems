@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 
-from .models import Part, BomLine, CAT_RESISTOR, CAT_CAPACITOR
+from .models import Part, BomLine, CAT_RESISTOR, CAT_CAPACITOR, SIZE_THT
 
 # KiCad のチップ部品のフットプリント名「R_0805_2012Metric」の、インチ表記(0805)とミリ表記(2012)
 _METRIC_SIZE_RE = re.compile(r"_(\d{4})_(\d{4})Metric", re.IGNORECASE)
@@ -74,9 +74,12 @@ def size_from_footprint(footprint: str) -> str:
 
     Resistor_SMD:R_0805_2012Metric  → 2012
     Package_TO_SOT_SMD:SOT-23       → SOT-23
+    Capacitor_THT:C_Disc_D3.0mm…    → スルーホール(抵抗・コンデンサーだけ)
     """
     if not footprint:
         return ""
+    if footprint.startswith(("Capacitor_THT:", "Resistor_THT:")):
+        return SIZE_THT
     m = _METRIC_SIZE_RE.search(footprint)
     if m:
         return m.group(2)
