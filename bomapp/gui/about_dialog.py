@@ -20,7 +20,7 @@ NOTICE_HTML = f"""
 </style>
 
 <h3>1. {APP_NAME}とは</h3>
-<p>KiCad の回路図から出力された PDF をもとに、部品リストを作成するためのソフトです。
+<p>KiCad の回路図をもとに、部品リストを作成するためのソフトです。
 このソフトは個人で作成されたものであり、KiCad とは一切の関係がありません。</p>
 
 <h3>2. 利用・配布について</h3>
@@ -34,7 +34,7 @@ NOTICE_HTML = f"""
 Copyright (c) 2026 Glass50436</p>
 
 <h3>3. 無保証・免責</h3>
-<p>このソフトの表示や計算(回路図PDFからの部品の読み取り・単価・小計・在庫など)が正しいことは保証しません。
+<p>このソフトの表示や計算(回路図からの部品の読み取り・単価・小計・在庫など)が正しいことは保証しません。
 発注の前に、必ず通販サイトで型番・価格・在庫を確かめてください。
 このソフトを使ったことで生じた損害(発注の誤りなど)について、作成者は責任を負いません。</p>
 
@@ -82,7 +82,7 @@ class AboutDialog(QDialog):
         lay = QVBoxLayout(self)
         head = QLabel(f"<span style='font-size:16pt; font-weight:bold'>{APP_NAME}</span>"
                       f"&nbsp;&nbsp;バージョン {APP_VERSION}<br>"
-                      "KiCad の回路図PDFから部品リストを作り、発注先を管理するソフトです。")
+                      "KiCad の回路図から部品リストを作り、発注先を管理するソフトです。")
         head.setTextFormat(Qt.RichText)
         lay.addWidget(head)
         self.text = QTextBrowser()

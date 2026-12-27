@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .models import Part
 from .pdf_extract import extract_parts_from_pdf
+from .pdf_paths import is_located
 
 
 @dataclass
@@ -28,6 +29,8 @@ class PdfState:
 def check_pdf(path: str, prev: PdfState | None = None) -> PdfState:
     """いまの状態を調べる。前に調べたとき(prev)から変わっていなければ、PDFは読み直さない。"""
     p = Path(path)
+    if not is_located(path):  # ほかの人のパソコンにあるPDF(ファイル名だけ分かる)
+        return PdfState(folder=False)
     try:
         st = p.stat()
     except OSError:

@@ -1,6 +1,7 @@
 """KiCad の回路図(.kicad_sch)から、KiCad に付いているコマンド(kicad-cli)で回路図PDFを作る。
 
 使うところ(1.8.0、ユーザーの要望):
+  - 回路図の取り込み(1.9.0): 回路図と同じフォルダにPDFを作り、部品リストを作る・追加する
   - 「KiCad から更新」: 回路図PDFを作り直して、部品リストに取り込む
   - 回路図の保存に気づく帯: 保存されたら一時ファイルにPDFを作り、部品が変わっていれば知らせる
 
@@ -9,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -17,6 +19,7 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .models import Part
 from .pdf_extract import extract_parts_from_pdf
@@ -46,8 +49,12 @@ def find_cli() -> Path | None:
 
 def export_pdf(cli: Path, sch: Path, out: Path) -> None:
     """回路図PDFを out に作る。作れなければ KicadCliError。"""
+    _export(cli, ["pdf"], sch, out)
+
+
+def _export(cli: Path, kind: list[str], sch: Path, out: Path) -> None:
     try:
-        r = subprocess.run([str(cli), "sch", "export", "pdf", "-o", str(out), str(sch)],
+        r = subprocess.run([str(cli), "sch", "export", *kind, "-o", str(out), str(sch)],
                            capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as ex:
@@ -60,9 +67,45 @@ def export_pdf(cli: Path, sch: Path, out: Path) -> None:
 
 
 def export_and_read(cli: Path, sch: Path, out: Path) -> list[Part]:
-    """回路図PDFを out に作って、部品を読む。"""
+    """回路図PDFを out に作って、部品を読む。部品の ID も付ける(読めなければ、ID なしで続ける)。"""
     export_pdf(cli, sch, out)
-    return extract_parts_from_pdf(out, exclude_mounting_holes=False)
+    parts = extract_parts_from_pdf(out, exclude_mounting_holes=False)
+    net = out.with_suffix(".net.xml")
+    try:
+        _export(cli, ["netlist", "--format", "kicadxml"], sch, net)
+        set_uids(parts, read_uids(net))
+    except (KicadCliError, OSError, ElementTree.ParseError):
+        pass
+    return parts
+
+
+def read_uids(netlist: Path) -> dict[str, str]:
+    """KiCad のネットリスト(XML)から、番号 → 部品の ID。同じシートを2回使うと部品の UUID は同じになるので、
+    シートの場所と合わせて短い印にする。"""
+    out: dict[str, str] = {}
+    twice = set()
+    for c in ElementTree.parse(netlist).getroot().iterfind("components/comp"):
+        ref, sheet = c.get("ref") or "", c.find("sheetpath")
+        own = " ".join(sorted((c.findtext("tstamps") or c.findtext("tstamp") or "").split()))
+        if not ref or not own:
+            continue
+        if ref in out:
+            twice.add(ref)
+        text = (sheet.get("tstamps") or "" if sheet is not None else "") + own
+        out[ref] = hashlib.sha1(text.encode()).hexdigest()[:12]
+    return {r: u for r, u in out.items() if r not in twice}
+
+
+def set_uids(parts: list[Part], uids: dict[str, str]) -> None:
+    """部品に ID を付ける。1つのICを分けて描いた部品(U1A・U1B)は、ネットリストでは U1 なので、記号を足す。"""
+    for p in parts:
+        m = re.fullmatch(r"(.*\d)([A-Z]{1,2})", p.reference)
+        if p.reference in uids:
+            p.uid = uids[p.reference]
+        elif m and m[1] in uids:
+            p.uid = uids[m[1]] + m[2]
+        else:
+            p.uid = ""
 
 
 # ================= 回路図ファイル =================
@@ -111,6 +154,13 @@ def root_of(sch: Path) -> Path:
         if root != sch and sch in sheet_files(root)[1:]:
             return root
     return sch
+
+
+def drop_sheets(paths: list[Path]) -> list[Path]:
+    """フォルダの中身をまとめてドロップしたときなど: ほかの回路図のシートになっているものを除く。"""
+    schs = {p: Path(os.path.normpath(p)) for p in paths if p.suffix.lower() == SCH_SUFFIX}
+    inner = {s for top in schs.values() for s in sheet_files(top)[1:] if s != top} if len(schs) > 1 else set()
+    return [p for p in paths if schs.get(p) not in inner] or list(paths)
 
 
 # ================= 保存に気づく =================

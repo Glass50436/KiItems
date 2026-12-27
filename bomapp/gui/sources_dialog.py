@@ -1,4 +1,4 @@
-"""「PDFを編集」(ツールバーと「ツール」メニュー): 部品リストに入れた回路図PDF(基板)を
+"""「基板を編集」(ツールバーと「ツール」メニュー): 部品リストに入れた回路図PDF(基板)を
 別ウィンドウで一覧にし、追加・名前(基板名)の変更・更新・プレビュー・PDFの保存先を参照・削除 を行う。
 行の右クリックのメニューにも同じ項目がある。
 
@@ -14,6 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 
 from ..core.pdf_extract import is_bom_target
+from ..core.pdf_paths import is_located
 from .pdf_preview import show_in_folder
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
@@ -25,7 +26,7 @@ class SourcesDialog(QDialog):
     def __init__(self, win, parent=None):
         super().__init__(parent or win)
         self.win = win
-        self.setWindowTitle("回路図PDFの一覧")
+        self.setWindowTitle("基板の一覧")
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.setAttribute(Qt.WA_DeleteOnClose)  # 閉じたら消す(次に開くときは作り直す)
         self.setModal(False)
@@ -35,7 +36,7 @@ class SourcesDialog(QDialog):
         self.lbl_info = QLabel()
         lay.addWidget(self.lbl_info)
         self.list = QTreeWidget()
-        self.list.setHeaderLabels(["名前(基板名)", "部品数", "回路図PDF(ファイル名)"])
+        self.list.setHeaderLabels(["名前(基板名)", "部品数", "回路図のPDF(ファイル名)"])
         self.list.setRootIsDecorated(False)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.list.header().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -49,7 +50,7 @@ class SourcesDialog(QDialog):
         lay.addWidget(self.list, 1)
 
         row = QHBoxLayout()
-        self.btn_add = QPushButton("回路図PDFを追加…")
+        self.btn_add = QPushButton("回路図を追加…")
         self.btn_add.clicked.connect(self._add)
         self.btn_rename = QPushButton("名前を変更…")
         self.btn_rename.setToolTip("基板名を変えます。2枚以上のときは、リファレンスの前の"
@@ -66,7 +67,7 @@ class SourcesDialog(QDialog):
         self.btn_folder.setToolTip("このPDFが保存されているフォルダを開き、ファイルを選んだ状態にします")
         self.btn_folder.clicked.connect(self._show_in_folder)
         self.btn_remove = QPushButton("削除…")
-        self.btn_remove.setToolTip("この回路図PDFを部品リストから削除します"
+        self.btn_remove.setToolTip("この基板を部品リストから削除します"
                                    "(PDFのファイルそのものは消えません。Ctrl+Z で戻せます)")
         self.btn_remove.clicked.connect(self._remove)
         for b in (self.btn_add, self.btn_rename, self.btn_update, self.btn_preview, self.btn_folder,
@@ -97,11 +98,11 @@ class SourcesDialog(QDialog):
             self.list.addTopLevelItem(item)
         if sources:
             self.lbl_info.setText(
-                "この部品リストに入れた回路図PDF(基板)です。\n"
+                "この部品リストに入れた回路図(基板)です。\n"
                 "2枚以上あるときは、部品のリファレンスの前に基板名が付きます(例: main基板:R1)。")
         else:
-            self.lbl_info.setText("この部品リストには、まだ回路図PDFが入っていません。\n"
-                                  "「回路図PDFを追加…」で追加できます。")
+            self.lbl_info.setText("この部品リストには、まだ回路図が入っていません。\n"
+                                  "「回路図を追加…」で追加できます。")
         n = self.list.topLevelItemCount()
         if n:
             self.list.setCurrentItem(self.list.topLevelItem(min(max(current or 0, 0), n - 1)))
@@ -119,7 +120,7 @@ class SourcesDialog(QDialog):
             b.setEnabled(has)
         if has:
             pdf = self.win.doc.sources[self._index()].pdf
-            exists = bool(pdf) and Path(pdf).exists()
+            exists = is_located(pdf) and Path(pdf).exists()
             self.btn_preview.setEnabled(exists)
             self.btn_folder.setEnabled(exists)
             self.btn_folder.setToolTip("このPDFが保存されているフォルダを開き、ファイルを選んだ状態にします"
@@ -172,7 +173,7 @@ class SourcesDialog(QDialog):
 
     def _show_in_folder(self):
         i = self._index()
-        if i is not None and self.win.doc.sources[i].pdf:
+        if i is not None and is_located(self.win.doc.sources[i].pdf):
             show_in_folder(Path(self.win.doc.sources[i].pdf), self)
 
     def _remove(self):

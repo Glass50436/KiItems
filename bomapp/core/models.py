@@ -72,6 +72,7 @@ class Part:
     footprint: str = ""
     fields: dict[str, str] = field(default_factory=dict)  # PDFに埋め込まれた全プロパティ
     page: int = 1
+    uid: str = ""  # KiCad の部品の ID(1.9.0)。番号が変わっても変わらない。PDFからは分からないので、そのときは ""
 
     @property
     def mpn(self) -> str:

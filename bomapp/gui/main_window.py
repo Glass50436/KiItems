@@ -38,6 +38,8 @@ from ..core.digikey import DigiKeyClient, DigiKeyError, is_digikey_url, product_
 from ..core.sync import SyncSession, is_cloud_path, make_backup, side_dir
 from ..core import file_assoc, team, updater
 from ..core.appdirs import config_dir
+from ..core import pdf_paths
+from ..core.pdf_paths import is_located
 from ..core.partsdb import default_db_path, filled_from, has_order
 from ..core.errorlog import log_error
 from ..core.grouping import compact_refs, natural_key, line_category
@@ -48,7 +50,7 @@ from ..core.models import (
 from ..core.pdf_extract import NotKicadPdfError, extract_parts_from_pdf, is_bom_target
 from ..core.pdf_watch import PdfState, check_pdf
 from ..core import kicad_cli, price_check, templates
-from ..core.project import BomDocument, NotProjectFileError, PdfDiff, EXTENSION
+from ..core.project import BomDocument, NotProjectFileError, PdfDiff, PdfSource, EXTENSION
 from ..core.suppliers import (
     SUPPLIERS, SEARCH_SUPPLIERS, DEFAULT_SUPPLIER_IDS, search_url, supplier_name, normalize_supplier,
     supplier_from_url,
@@ -79,8 +81,9 @@ from .share_dialog import ShareDialog
 from .about_dialog import AboutDialog
 from .db_setup_dialog import DbSetupDialog, JOIN, LOCAL, FILE
 
-OPEN_FILTER = (f"部品リスト・回路図PDF (*{EXTENSION} *.pdf);;"
-               f"部品リスト (*{EXTENSION});;回路図PDF (*.pdf)")
+SOURCE_SUFFIXES = (kicad_cli.SCH_SUFFIX, ".pdf")  # 部品を読めるファイル(.kicad_sch は、PDFを作って読む)
+OPEN_FILTER = (f"部品リスト・回路図 (*{EXTENSION} *{kicad_cli.SCH_SUFFIX} *.pdf);;"
+               f"部品リスト (*{EXTENSION});;KiCad の回路図 (*{kicad_cli.SCH_SUFFIX});;回路図PDF (*.pdf)")
 SAVE_FILTER = f"部品リスト (*{EXTENSION})"
 
 
@@ -335,11 +338,13 @@ QPushButton:hover:!checked { background: @view_hover; }
 QPushButton:checked { background: @highlight; color: @on_highlight; border-color: @highlight; }
 """
 
-DROP_GUIDE = ("ここに KiCad の回路図PDF か、保存した部品リスト(.kiitems)をドラッグ&ドロップ\n"
-              "または、この欄をクリックしてファイルを選んで開く(「ファイル → 開く」 Ctrl+O でも開けます)")
+# 文は、どちらもユーザーが選んだもの。1行目は太字
+DROP_GUIDE = ('<p style="font-size: 17px; margin: 0 0 4px 0;"><b>KiCad の回路図をここにドラッグ&amp;ドロップ</b></p>'
+              "クリックしてファイルを選ぶこともできます<br>"
+              "開けるファイル：回路図（.kicad_sch・PDF）、部品リスト（.kiitems）")
 # 回路図PDFが入っている部品リストでの案内(PDFを足して、複数の基板の部品をまとめて管理する)
-ADD_GUIDE = ("ここに回路図PDFをドラッグ&ドロップするか、この欄をクリックすると、"
-             "この部品リストに回路図PDFを追加します(複数の基板の部品をまとめて管理できます)")
+ADD_GUIDE = ("<b>別の基板を追加するには、回路図（.kicad_sch・PDF）をここにドラッグ&amp;ドロップするか、"
+             "クリックして選びます</b>")
 
 
 class ClampLabel(QWidget):
@@ -450,35 +455,23 @@ DROP_HEIGHT_EMPTY = 192    # 部品リストが空のとき(ふだんの3倍)
 
 class DropArea(QLabel):
     """上の点線の欄。ドラッグ&ドロップの案内と、開いている部品リストの情報を出す。
-    クリックすると clicked を出す(回路図PDFのプレビュー、またはファイルを開く)。
-    右端に「KiCadからPDFを取り込む方法」のボタン(btn_guide)を置く(ユーザーの要望)。"""
+    クリックすると clicked を出す(回路図PDFのプレビュー、またはファイルを開く)。"""
     clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAlignment(Qt.AlignCenter)
+        self.setTextFormat(Qt.RichText)
         self.setText(DROP_GUIDE)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(DROP_HEIGHT)
         self.setFrameShape(QFrame.StyledPanel)
-        self.btn_guide = QPushButton(KICAD_GUIDE_TITLE, self)
-        self.btn_guide.setToolTip("KiCad で回路図PDFを作って、KiItems に取り込むまでの手順を表示します")
-        self.btn_guide.setFocusPolicy(Qt.TabFocus)
-        self.setWordWrap(True)  # 幅が狭いときは折り返す(文がボタンの下に隠れないように)
-        self.btn_guide.ensurePolished()
-        # 右の余白をボタンの分だけ空ける。ボタンは余白の中に置く(レイアウトだと余白の内側に入ってしまう)
+        self.setWordWrap(True)  # 幅が狭いときは折り返す
         set_style(
             self,
             "QLabel { border: 2px dashed @border_strong; border-radius: 8px;"
-            " color: @drop_text; background: @drop; font-size: 13px; padding: 8px;"
-            f" padding-right: {self.btn_guide.sizeHint().width() + 24}px; }}"
+            " color: @drop_text; background: @drop; font-size: 13px; padding: 8px; }"
             "QLabel:hover { background: @view_hover; border-color: @drop_hover_line; }")
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        size = self.btn_guide.sizeHint()
-        self.btn_guide.setGeometry(self.width() - size.width() - 14, (self.height() - size.height()) // 2,
-                                   size.width(), size.height())
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
@@ -541,6 +534,7 @@ class MainWindow(QMainWindow):
 
         # 回路図PDFが書き換えられた・なくなったことに気づく(5秒ごとに日時と大きさだけを見る)
         self._pdf_states: dict[str, PdfState] = {}
+        self._sch_parts: dict[str, list[Part]] = {}  # 回路図を取り込むときに読んだ部品(PDFの場所ごと。ID を付けるため)
         self._pdf_dismissed: set[tuple] = set()  # 「あとで」にしたもの(PDFの場所, 状態の stamp)
         self._pdf_checking = False
         self._pdf_relay = _PdfWatchRelay(self)
@@ -599,7 +593,7 @@ class MainWindow(QMainWindow):
 
         self.act_new = QAction("新しい部品リストを作成", self)
         self.act_new.setShortcut(QKeySequence.New)
-        self.act_new.setToolTip("回路図PDFを使わず、空の部品リストから始める (Ctrl+N)")
+        self.act_new.setToolTip("回路図を使わず、空の部品リストから始める (Ctrl+N)")
         self.act_new.triggered.connect(self.new_document)
 
         # 部品リストのテンプレート(1.8.0、ユーザーの要望)
@@ -613,7 +607,7 @@ class MainWindow(QMainWindow):
         self.act_open = QAction("開く…", self)
         set_icon(self.act_open, theme.standard_icon, QStyle.SP_DialogOpenButton)
         self.act_open.setShortcut(QKeySequence.Open)
-        self.act_open.setToolTip("回路図PDF、または保存した部品リスト(.kiitems)を開く (Ctrl+O)")
+        self.act_open.setToolTip("KiCad の回路図(.kicad_sch・PDF)、または保存した部品リスト(.kiitems)を開く (Ctrl+O)")
         self.act_open.triggered.connect(self.open_dialog)
 
         self.act_merge = QAction("複数の部品リストを統合…", self)
@@ -647,21 +641,21 @@ class MainWindow(QMainWindow):
         self.act_kicad = QAction("KiCad から更新", self)
         set_icon(self.act_kicad, action_icon, "refresh", padded=False)
         self.act_kicad.setToolTip("KiCad で保存した回路図からPDFを作り直し、変わった部品を取り込みます\n"
-                                  "(初めてのときは、元の回路図を選びます)")
+                                  "(初めてのときは、使う回路図を確かめます)")
         self.act_kicad.triggered.connect(lambda: self.update_from_kicad())
         self.act_kicad_pick = QAction("KiCad の回路図を選び直す…", self)
         self.act_kicad_pick.setToolTip("「KiCad から更新」で使う回路図(.kicad_sch)を選び直します")
         self.act_kicad_pick.triggered.connect(lambda: self.update_from_kicad(repick=True))
 
-        self.act_add_pdf = QAction("回路図PDFを追加…", self)
-        self.act_add_pdf.setToolTip("この部品リストに、別の基板の回路図PDFを追加します")
+        self.act_add_pdf = QAction("回路図を追加…", self)
+        self.act_add_pdf.setToolTip("この部品リストに、別の基板の回路図(.kicad_sch・PDF)を追加します")
         self.act_add_pdf.triggered.connect(lambda: self.add_pdf_dialog())
         # ツールバーの「回路図のPDFを更新」の代わりに置く(ユーザーの要望)。
         # 別ウィンドウで、入っている回路図PDFの名前の変更・更新・削除ができる
-        self.act_sources = QAction("PDFを編集…", self)
+        self.act_sources = QAction("基板を編集…", self)
         set_icon(self.act_sources, theme.standard_icon, QStyle.SP_FileDialogDetailedView)
-        self.act_sources.setIconText("PDFを編集")  # ツールバーでは「…」を付けない
-        self.act_sources.setToolTip("部品リストに入れた回路図PDFの一覧を別のウィンドウで表示します"
+        self.act_sources.setIconText("基板を編集")  # ツールバーでは「…」を付けない
+        self.act_sources.setToolTip("部品リストに入れた基板の一覧を別のウィンドウで表示します"
                                     "(名前の変更・更新・削除ができます)")
         self.act_sources.triggered.connect(self.show_sources)
 
@@ -811,7 +805,7 @@ class MainWindow(QMainWindow):
         self.btn_drop_fold.setCursor(Qt.PointingHandCursor)
         self.btn_drop_fold.clicked.connect(
             lambda: self.set_drop_collapsed(not self.settings.drop_collapsed))
-        tb.addWidget(self.btn_drop_fold)
+        self.act_drop_fold = tb.addWidget(self.btn_drop_fold)
         self.btn_drop_fold.setIconSize(QSize(FOLD_ICON, FOLD_ICON))  # 足したあとで(ツールバーの大きさに変えられるため)
         # Excel・CSV・JSONへの書き出しはツールバーに置かない(「ファイル」メニューから使う)
         self.addToolBar(tb)
@@ -823,7 +817,6 @@ class MainWindow(QMainWindow):
 
         self.drop = DropArea()
         self.drop.clicked.connect(self._on_drop_clicked)
-        self.drop.btn_guide.clicked.connect(self.show_kicad_guide)
         root.addWidget(self.drop)
         self.set_drop_collapsed(self.settings.drop_collapsed, save=False)
 
@@ -1024,12 +1017,15 @@ class MainWindow(QMainWindow):
 
     def set_drop_collapsed(self, collapsed: bool, save: bool = True):
         """上の点線の欄を折りたたむ / 開く(次に起動したときも同じ。ユーザーの要望)。
-        折りたたんでいても、ウィンドウのどこにでもPDFをドロップできる。"""
-        self.drop.setVisible(not collapsed)
+        折りたたんでいても、ウィンドウのどこにでもPDFをドロップできる。
+        部品リストが空のあいだは、折りたたむ設定でも欄を出し、ボタンは隠す(ユーザーの要望)。"""
+        empty = self._is_empty_doc()
+        self.drop.setVisible(empty or not collapsed)
+        self.act_drop_fold.setVisible(not empty)
         set_icon(self.btn_drop_fold, chevron_icon, 180 if collapsed else 0)
         self.btn_drop_fold.setToolTip(
-            "PDFをドラッグ&ドロップする欄を開く" if collapsed
-            else "PDFをドラッグ&ドロップする欄を折りたたむ\n"
+            "回路図をドラッグ&ドロップする欄を開く" if collapsed
+            else "回路図をドラッグ&ドロップする欄を折りたたむ\n"
                  "(折りたたんでも、ウィンドウにドロップすれば取り込めます)")
         if save and self.settings.drop_collapsed != collapsed:
             self.settings.drop_collapsed = collapsed
@@ -1334,8 +1330,8 @@ class MainWindow(QMainWindow):
     # ---- KiCad の回路図の保存に気づく ----
     def _check_schs(self):
         """「KiCad から更新」で選んだ回路図が保存されていないかを、別のスレッドで調べる。"""
-        links = {s.pdf: sch for s in (self.doc.sources if self.doc is not None else [])
-                 if (sch := self.settings.sch_paths.get(s.pdf))}
+        links = {s.pdf: schs for s in (self.doc.sources if self.doc is not None else [])
+                 if (schs := self._watched_schs(s))}
         if self._sch_checking or self._kicad_busy or not links:
             return
         cli = kicad_cli.find_cli()
@@ -1346,7 +1342,8 @@ class MainWindow(QMainWindow):
 
         def work():
             states = {}
-            for pdf, sch in links.items():
+            for pdf, schs in links.items():
+                sch = next((x for x in schs if Path(x).is_file()), schs[0])
                 try:
                     states[pdf] = kicad_cli.check_sch(cli, sch, pdf, prev.get(pdf))
                 except Exception:  # 1枚が調べられなくても、ほかは調べる(次の回にもう一度)
@@ -1358,6 +1355,11 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _watched_schs(self, s: PdfSource) -> list[str]:
+        """保存されていないかを見る回路図の候補。このパソコンで使ったものを先に。部品リストに入っている位置は、
+        共有モードのときだけ見る(人から受け取っただけのファイルの回路図を、押す前に KiCad で読まないように)。"""
+        return [x for x in (self.settings.sch_paths.get(s.pdf), s.sch if self.session is not None else "") if x]
+
     def _on_schs_checked(self, states: dict):
         self._sch_checking = False
         self._sch_states = states
@@ -1368,7 +1370,7 @@ class MainWindow(QMainWindow):
         holes, out = self.settings.exclude_mounting_holes, []
         for i, s in enumerate(self.doc.sources if self.doc is not None else []):
             st = self._sch_states.get(s.pdf)
-            if (st is None or not st.newer or st.parts is None or st.sch != self.settings.sch_paths.get(s.pdf)
+            if (st is None or not st.newer or st.parts is None or st.sch not in self._watched_schs(s)
                     or (st.sch, st.stamp) in self._pdf_dismissed):
                 continue
             diff = self.doc.diff_parts(st.parts, i, lambda p: is_bom_target(p, holes))
@@ -1396,7 +1398,8 @@ class MainWindow(QMainWindow):
         else:
             head = "KiCad の回路図が保存されました" if self._pdf_bar_sch else "回路図PDFが新しくなっています"
             counts = "、".join(f"{label} {len(refs)} 個" for label, refs in (
-                ("増えた部品", diff.added), ("消えた部品", diff.removed), ("変わった部品", diff.changed)) if refs)
+                ("増えた部品", diff.added), ("消えた部品", diff.removed), ("変わった部品", diff.changed),
+                ("番号が入れ替わった部品", diff.renumbered)) if refs)
             text = (f"{head}: {name}" + NL
                     + f"{counts}。まだ部品リストには反映していません。")
             self.btn_pdf_update.setText("更新する")
@@ -1440,6 +1443,11 @@ class MainWindow(QMainWindow):
         if st is not None:
             self._pdf_dismissed.add((pdf, st.stamp))
 
+    def _is_empty_doc(self) -> bool:
+        """新しい部品リストのまま(部品もPDFも入っていない)か。"""
+        doc = self.doc
+        return doc is None or not (doc.sources or doc.parts or doc.manual)
+
     def _update_drop_text(self):
         """上の点線の欄。回路図PDFを取り込むまでは、開くための案内。
         回路図PDFが入っている部品リストでは、入っている回路図PDF(基板)と、PDFを追加する案内
@@ -1447,20 +1455,20 @@ class MainWindow(QMainWindow):
         doc = self.doc
         has_pdf = doc is not None and bool(doc.sources)
         # 新しい(空の)部品リストのあいだは、欄を高くして目立たせる。部品かPDFが入ったら戻す(ユーザーの要望)
-        empty = doc is None or not (doc.sources or doc.parts or doc.manual)
-        self.drop.setMinimumHeight(DROP_HEIGHT_EMPTY if empty else DROP_HEIGHT)
+        self.drop.setMinimumHeight(DROP_HEIGHT_EMPTY if self._is_empty_doc() else DROP_HEIGHT)
+        self.set_drop_collapsed(self.settings.drop_collapsed, save=False)
         if has_pdf:
             names = "、".join(f"{s.name}({Path(s.pdf).name})" if s.pdf else s.name
                              for s in doc.sources)
-            self.drop.setText(f"回路図PDF({len(doc.sources)}枚): {names}\n{ADD_GUIDE}")
-            self.drop.setToolTip("クリックすると、回路図PDFを選んでこの部品リストに追加できます"
+            self.drop.setText(f"{ADD_GUIDE}<br>回路図PDF({len(doc.sources)}枚): {html.escape(names)}")
+            self.drop.setToolTip("クリックすると、回路図(.kicad_sch・PDF)を選んでこの部品リストに追加できます"
                                  "(いくつでも選べます)。\n入っている回路図PDFは"
-                                 "ツールバーの「PDFを編集」で確かめ、"
+                                 "ツールバーの「基板を編集」で確かめ、"
                                  "名前の変更・更新・削除ができます")
         else:
             self.drop.setText(DROP_GUIDE)
-            self.drop.setToolTip("クリックすると、回路図PDF・部品リストを選んで開けます"
-                                 "(前に回路図PDFを開いたフォルダから選べます)")
+            self.drop.setToolTip("クリックすると、回路図(.kicad_sch・PDF)・部品リストを選んで開けます"
+                                 "(前に回路図を開いたフォルダから選べます)")
         self.act_preview.setEnabled(has_pdf)
         multi = has_pdf and len(doc.sources) > 1
         # 2枚以上: 押すと候補のメニュー。1枚: 押すとすぐプレビュー
@@ -1468,7 +1476,7 @@ class MainWindow(QMainWindow):
         self.act_preview.setToolTip(
             "押すと、プレビューする回路図PDFを選べます" if multi
             else "回路図PDFを別のウィンドウで表示します" if has_pdf
-            else "回路図PDFを取り込むと使えます")
+            else "回路図を取り込むと使えます")
 
     def _fill_preview_menu(self):
         """「回路図をプレビュー」の候補: 基板ごとの回路図PDF。"""
@@ -1501,11 +1509,11 @@ class MainWindow(QMainWindow):
         if not doc.sources[index].pdf:
             return
         path = Path(doc.sources[index].pdf)
-        if not path.exists():
+        if not is_located(str(path)) or not path.exists():
             QMessageBox.information(
                 self, "回路図のプレビュー",
                 f"回路図PDFが見つかりません。\n{path}\n\n"
-                "場所が変わったときは「PDFを編集」の「更新」で選び直してください。")
+                "場所が変わったときは「基板を編集」の「更新」で選び直してください。")
             return
         self.show_pdf_preview(path)
 
@@ -1538,18 +1546,18 @@ class MainWindow(QMainWindow):
     # ================= 開く =================
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() and any(
-                u.toLocalFile().lower().endswith((".pdf", EXTENSION)) for u in e.mimeData().urls()):
+                u.toLocalFile().lower().endswith((*SOURCE_SUFFIXES, EXTENSION)) for u in e.mimeData().urls()):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        """部品リスト(.kiitems)は開く。回路図PDFは、いまの部品リストに回路図PDFが入っていれば
+        """部品リスト(.kiitems)は開く。回路図(.kicad_sch・PDF)は、いまの部品リストに回路図PDFが入っていれば
         追加する(いくつでも。ユーザーの要望)。まだなければ、1枚目で部品リストを作り、残りを追加する。"""
         paths = [Path(u.toLocalFile()) for u in e.mimeData().urls()]
         listfile = next((p for p in paths if p.suffix.lower() == EXTENSION), None)
         if listfile is not None:
             self.open_path(listfile)
             return
-        pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
+        pdfs = kicad_cli.drop_sheets([p for p in paths if p.suffix.lower() in SOURCE_SUFFIXES])
         if not pdfs:
             return
         if self.doc is None or not self.doc.sources:
@@ -1561,7 +1569,7 @@ class MainWindow(QMainWindow):
 
     def open_dialog(self, start: str | None = None):
         path, _ = QFileDialog.getOpenFileName(
-            self, "回路図PDF・部品リストを開く", start or self.settings.last_dir, OPEN_FILTER)
+            self, "回路図・部品リストを開く", start or self.settings.last_dir, OPEN_FILTER)
         if path:
             self.open_path(Path(path))
 
@@ -1784,14 +1792,24 @@ class MainWindow(QMainWindow):
                                                  "KiItems で開きます。")
 
     def open_path(self, path: Path) -> bool:
-        """回路図PDF(新しい部品リストを作る)か、保存した部品リスト(.kiitems)を開く。
+        """回路図(.kicad_sch・PDF。新しい部品リストを作る)か、保存した部品リスト(.kiitems)を開く。
         いまの部品リストに保存していない変更があれば、先に聞く。"""
         if not self.maybe_save():
             return False
+        made = path.suffix.lower() == kicad_cli.SCH_SUFFIX
+        if made:
+            pdf = self._pdf_from_sch(path)
+            if pdf is None:
+                return False
+            path = pdf
         doc = self._load_project(path) if path.suffix.lower() == EXTENSION else self._load_pdf(path)
         if doc is None:
             return False
+        if made and doc.sources:
+            doc.learn_uids(0, self._sch_parts.pop(str(path), []))
         self._set_document(doc, path.parent)
+        if made:
+            self.statusBar().showMessage(f"KiCad の回路図を取り込みました。回路図PDFを作った場所: {path}", 8000)
         return True
 
     def load_pdf(self, path: Path) -> bool:
@@ -1848,7 +1866,7 @@ class MainWindow(QMainWindow):
         self._rebuild_lines()
         if folder is not None:
             self.settings.last_dir = str(folder)
-        if doc.source_pdf and Path(doc.source_pdf).parent.exists():
+        if is_located(doc.source_pdf) and Path(doc.source_pdf).parent.exists():
             # 回路図PDFのあるフォルダを覚えておく(上の欄をクリックしたとき、ここから選ぶ)
             self.settings.last_pdf_dir = str(Path(doc.source_pdf).parent)
         if folder is not None or doc.source_pdf:
@@ -1922,6 +1940,7 @@ class MainWindow(QMainWindow):
         ユーザーの要望)。
         """
         try:
+            self._share_schs(path)
             self.doc.save(path, None, self.settings.exclude_mounting_holes)
             if self.session is not None and self.session.path != path:
                 self._end_session()  # 別の名前で保存した: 前のファイルの共有はやめる
@@ -1985,7 +2004,7 @@ class MainWindow(QMainWindow):
                 + "・一覧で表示 / まとめて表示" + NL
                 + "・種類ごとの折りたたみ" + NL
                 + "・「選択中の部品」の幅と折りたたみ" + NL
-                + "・PDFをドラッグする欄の折りたたみ" + NL
+                + "・回路図をドラッグする欄の折りたたみ" + NL
                 + "・ウィンドウの大きさ" + NL
                 + "・配色(Windows の設定に合わせる)" + NL + NL
                 + "部品リスト・部品ライブラリ・ほかの設定は変わりません。",
@@ -2026,6 +2045,7 @@ class MainWindow(QMainWindow):
         if self.doc is None or not self.doc.path or not self._modified:
             return True
         try:
+            self._share_schs(self.doc.path)
             if self.session is not None:
                 self.session.record_local(self.doc)
             else:
@@ -2191,15 +2211,16 @@ class MainWindow(QMainWindow):
             if index is None:
                 return
         cur = self.doc.sources[index].pdf if index is not None else ""
-        start = cur or self.settings.last_pdf_dir or self.settings.last_dir
+        start = cur if is_located(cur) else self.settings.last_pdf_dir or self.settings.last_dir
         # いまの回路図PDFを、一覧で選んだ状態で開く(そのまま「開く」を押せば、同じPDFを読み直せる)
         path = select_file(parent or self, "出し直した回路図PDFを選ぶ", start, "回路図PDF", "*.pdf")
         if path:
             self.update_from_pdf(Path(path), index or 0)
 
-    def update_from_pdf(self, path: Path, index: int = 0):
+    def update_from_pdf(self, path: Path, index: int = 0, parts: list[Part] | None = None):
+        """parts: 回路図から読んだ部品(ID 付き)。なければPDFから読む(ID は分からない)。"""
         try:
-            new_parts = extract_parts_from_pdf(path, exclude_mounting_holes=False)
+            new_parts = parts or extract_parts_from_pdf(path, exclude_mounting_holes=False)
         except NotKicadPdfError as ex:
             QMessageBox.warning(self, "読み込めません", str(ex))
             return
@@ -2215,6 +2236,8 @@ class MainWindow(QMainWindow):
             diff = self.doc.diff_parts(new_parts, index)
             same_pdf = str(path) == self.doc.sources[index].pdf
             if diff.is_empty and same_pdf:
+                if self.doc.learn_uids(index, new_parts):
+                    self._set_modified()
                 self.statusBar().showMessage("回路図PDFに変更はありませんでした。", 5000)
                 return
             old = self.doc.sources[index].pdf  # 別のPDFにしても、元の KiCad の回路図は同じ
@@ -2232,7 +2255,9 @@ class MainWindow(QMainWindow):
     # ================= KiCad の回路図から更新 =================
     def update_from_kicad(self, index: int | None = None, repick: bool = False):
         """KiCad の回路図(.kicad_sch)から回路図PDFを作り直し、部品リストに取り込む。
-        初めてのとき(repick なら毎回)は、回路図を選んでもらい、PDFを上書きする前に確かめる。"""
+        回路図は、このパソコンで前に使ったもの → 部品リストに入っている位置 → PDFの近く の順に自動で決め、
+        どれもないとき(repick なら毎回)だけ選んでもらう。このパソコンで初めてのときと、回路図を変えるときは、
+        PDFを上書きする前に必ず確かめる(どちらもユーザーが選んだ案)。"""
         if self.doc is None or not self.doc.sources or self._kicad_busy:
             return
         title = "KiCad から更新"
@@ -2247,42 +2272,48 @@ class MainWindow(QMainWindow):
                 return
         pdf_text = self.doc.sources[index].pdf
         pdf = Path(pdf_text)
-        if not pdf_text or not pdf.parent.is_dir():
+        if not is_located(pdf_text) or not pdf.parent.is_dir():
             QMessageBox.warning(self, title, "回路図PDFを置いていたフォルダが見つかりません。" + NL
                                 + "先に「ツール → 回路図のPDFを更新…」で、回路図PDFを選び直してください。")
             return
-        sch_text = self.settings.sch_paths.get(pdf_text, "")
-        first = repick or not sch_text or not Path(sch_text).is_file()
-        if not sch_text and not repick and not self._explain_kicad(pdf):
+        doc, source = self.doc, self.doc.sources[index]
+        linked = self.settings.sch_paths.get(pdf_text, "")
+        found = next((Path(x) for x in (linked, source.sch) if x and Path(x).is_file()), None) or kicad_cli.guess_sch(pdf)
+        known = bool(linked) and found == Path(linked) and not repick  # 確かめなくてよい
+        sch = None if repick else found
+        if sch is None and not repick and not linked and not self._explain_kicad(pdf):
             return
-        if first:
-            start = sch_text if Path(sch_text).is_file() and sch_text else kicad_cli.guess_sch(pdf) or pdf.parent
-            sch_text = select_file(self, f"{pdf.name} の元の、KiCad の回路図を選ぶ", str(start),
-                                   "KiCad の回路図", "*" + kicad_cli.SCH_SUFFIX)
-            if not sch_text:
-                return
-            root = kicad_cli.root_of(Path(sch_text))
-            if root != Path(os.path.normpath(sch_text)) and QMessageBox.question(
-                    self, title, f"{Path(sch_text).name} は、{root.name} の中のシートです。" + NL
-                    + f"一番上の回路図({root.name})を使いますか?" + NL
-                    + "(「いいえ」にすると、選んだシートの部品だけになります)",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
-                sch_text = str(root)
-        sch, doc = Path(sch_text), self.doc
+        first = not linked  # このパソコンで初めて(確認の文に出す)
 
         with tempfile.TemporaryDirectory(prefix="KiItems_", ignore_cleanup_errors=True) as d:
             tmp = Path(d) / "sch.pdf"
-            parts, error = self._run_busy("KiCad の回路図からPDFを作っています…",
-                                          lambda: kicad_cli.export_and_read(cli, sch, tmp))
-            if error is not None:
-                QMessageBox.warning(self, title, f"回路図からPDFを作れませんでした。{NL}{sch}{NL}{NL}{error}" + NL * 2
-                                    + "回路図PDFと部品リストは変えていません。")
-                return
-            # PDFを作っているあいだに、共有モードでほかの人が基板を変えたかもしれない
-            if (self.doc is not doc or index >= len(doc.sources) or doc.sources[index].pdf != pdf_text):
-                self.statusBar().showMessage("回路図PDFの一覧が変わったので、更新をやめました。もう一度押してください。", 6000)
-                return
-            if first and not self._confirm_sch(index, sch, pdf, parts):
+            while True:
+                auto = sch is not None
+                if not auto:
+                    text = select_file(self, f"{pdf.name} の元の、KiCad の回路図を選ぶ", str(found or pdf.parent),
+                                       "KiCad の回路図", "*" + kicad_cli.SCH_SUFFIX)
+                    if not text:
+                        return
+                    sch = found = self._ask_root(Path(text), title)
+                parts, error = self._run_busy("KiCad の回路図からPDFを作っています…",
+                                              lambda: kicad_cli.export_and_read(cli, sch, tmp))
+                if error is not None:
+                    QMessageBox.warning(self, title, f"回路図からPDFを作れませんでした。{NL}{sch}{NL}{NL}{error}" + NL * 2
+                                        + "回路図PDFと部品リストは変えていません。")
+                    if known or not auto:
+                        return
+                    sch = None  # 自動で見つけた回路図が読めない: 選んでもらう
+                    continue
+                if not self._same_source(doc, index, pdf_text):
+                    return
+                answer = "ok" if known else self._confirm_sch(index, sch, pdf, parts, first)
+                if answer == "ok":
+                    break
+                if answer != "other":
+                    return
+                sch, first = None, False
+            # 確かめているあいだに、共有モードでほかの人が基板を変えたかもしれない
+            if not self._same_source(doc, index, pdf_text):
                 return
             try:
                 shutil.copyfile(tmp, pdf)
@@ -2291,14 +2322,106 @@ class MainWindow(QMainWindow):
                                     "ほかのアプリで開いているときは、閉じてからもう一度押してください。" + NL * 2 + str(ex))
                 return
         self.settings.sch_paths[pdf_text] = str(sch)
+        source = doc.sources[index]
+        if source.sch != str(sch) and pdf_paths.share_ref(str(sch), doc.path):
+            source.sch = str(sch)  # ほかの人が選ばなくてよいように、部品リストにも入れる
+            self._set_modified()
         self.settings.save()
         self._pdf_states[pdf_text] = check_pdf(pdf_text)  # いま書いたPDFを、また知らせない
         self._dismiss_sch(pdf_text)
         changed = not doc.diff_parts(parts, index).is_empty
-        self.update_from_pdf(pdf, index)
+        self.update_from_pdf(pdf, index, parts)
         if not changed:
             self.statusBar().showMessage("回路図PDFを作り直しました。部品に変更はありませんでした。", 6000)
         self._update_pdf_bar()
+
+    def _same_source(self, doc: BomDocument, index: int, pdf_text: str) -> bool:
+        """KiCad を動かしているあいだに、基板の一覧が変わっていないか。"""
+        if self.doc is doc and index < len(doc.sources) and doc.sources[index].pdf == pdf_text:
+            return True
+        self.statusBar().showMessage("基板の一覧が変わったので、更新をやめました。もう一度押してください。", 6000)
+        return False
+
+    def _share_schs(self, path):
+        """このパソコンで使っている回路図の位置を、部品リストにまだなければ入れる(書く前に呼ぶ)。
+        もう入っていれば変えない(人によって違うときに、書き換え合わないように)。"""
+        for s in self.doc.sources if self.doc is not None else []:
+            link = self.settings.sch_paths.get(s.pdf, "")
+            if not s.sch and pdf_paths.share_ref(link, path):
+                s.sch = link
+
+    def _ask_root(self, sch: Path, title: str, parent=None) -> Path:
+        """選んだ回路図がほかの回路図のシートなら、一番上の回路図を使うかを聞く。戻り値: 使う回路図。"""
+        sch = Path(os.path.normpath(sch))
+        root = kicad_cli.root_of(sch)
+        if root != sch and QMessageBox.question(
+                parent or self, title, f"{sch.name} は、{root.name} の中のシートです。" + NL
+                + f"一番上の回路図({root.name})を使いますか?" + NL
+                + "(「いいえ」にすると、選んだシートの部品だけになります)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+            return root
+        return sch
+
+    def _pdf_from_sch(self, sch: Path, parent=None) -> Path | None:
+        """KiCad の回路図(.kicad_sch)の取り込み: 回路図と同じフォルダに、同じ名前の回路図PDFを作る(ユーザーが
+        選んだ案)。元の回路図も覚えるので、「KiCad から更新」と保存のお知らせがすぐ使える。
+        戻り値: 作ったPDF。やめた・作れなかったら None。"""
+        title = "KiCad の回路図を取り込む"
+        if self._kicad_busy:
+            return None
+        cli = kicad_cli.find_cli()
+        if cli is None:
+            QMessageBox.information(parent or self, title, "このパソコンに KiCad(7 以降)が見つかりません。" + NL
+                                    + "KiCad の回路図(.kicad_sch)を取り込むには、KiCad が必要です。" + NL * 2
+                                    + "KiCad のあるパソコンで回路図PDFを作れば、そのPDFを取り込めます。")
+            return None
+        sch = self._ask_root(sch, title, parent)
+        pdf = sch.with_suffix(".pdf")
+        with tempfile.TemporaryDirectory(prefix="KiItems_", ignore_cleanup_errors=True) as d:
+            tmp = Path(d) / "sch.pdf"
+            parts, error = self._run_busy("KiCad の回路図からPDFを作っています…",
+                                      lambda: kicad_cli.export_and_read(cli, sch, tmp))
+            if error is not None:
+                QMessageBox.warning(parent or self, title, f"回路図からPDFを作れませんでした。{NL}{sch}{NL}{NL}{error}")
+                return None
+            # 前に KiItems がこの回路図から作ったPDFなら、確かめずに作り直す
+            if pdf.exists() and not _same_file(self.settings.sch_paths.get(str(pdf), "") or pdf, sch):
+                pdf = self._ask_pdf_name(pdf, title, parent)
+                if pdf is None:
+                    return None
+            try:
+                shutil.copyfile(tmp, pdf)
+            except OSError as ex:
+                QMessageBox.warning(parent or self, title, f"回路図PDFを書き込めませんでした。{NL}{pdf}{NL}{NL}"
+                                    "ほかのアプリで開いているときは、閉じてからもう一度取り込んでください。" + NL * 2 + str(ex))
+                return None
+        self._sch_parts[str(pdf)] = parts
+        self.settings.sch_paths[str(pdf)] = str(sch)
+        self.settings.save()
+        self._dismiss_sch(str(pdf))
+        return pdf
+
+    def _ask_pdf_name(self, pdf: Path, title: str, parent=None) -> Path | None:
+        """回路図と同じ名前のPDFがもうあるとき: 上書きするか、別の名前にするかを聞く。やめたら None。"""
+        box = QMessageBox(QMessageBox.Question, title, f"同じフォルダに {pdf.name} がもうあります。", parent=parent or self)
+        box.setTextFormat(Qt.PlainText)
+        box.setInformativeText(f"{pdf}{NL}{NL}回路図から作ったPDFで上書きしますか?{NL}上書きすると、元に戻せません。")
+        over = box.addButton("上書きする", QMessageBox.DestructiveRole)
+        other = box.addButton("別の名前で作る…", QMessageBox.AcceptRole)
+        box.setDefaultButton(other)
+        box.setEscapeButton(box.addButton("キャンセル", QMessageBox.RejectRole))
+        box.exec()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        if clicked is over:
+            return pdf
+        if clicked is not other:
+            return None
+        n = 2
+        while (new := pdf.with_name(f"{pdf.stem}_{n}.pdf")).exists():
+            n += 1
+        path, _ = QFileDialog.getSaveFileName(parent or self, "回路図PDFの名前", str(new), "回路図PDF (*.pdf)")
+        return Path(path) if path else None
 
     def _explain_kicad(self, pdf: Path) -> bool:
         """まだ回路図を選んでいないPDFで初めて押したとき、選ぶ画面の前に出す説明(文面はユーザーと決めた)。"""
@@ -2318,18 +2441,42 @@ class MainWindow(QMainWindow):
         box.deleteLater()
         return chosen
 
-    def _confirm_sch(self, index: int, sch: Path, pdf: Path, parts: list[Part]) -> bool:
-        """初めて回路図を選んだとき: 違う回路図でPDFを上書きしないように、確かめる。"""
-        holes = self.settings.exclude_mounting_holes
-        diff = self.doc.diff_parts(parts, index, lambda p: is_bom_target(p, holes))
+    def _confirm_sch(self, index: int, sch: Path, pdf: Path, parts: list[Part], first: bool) -> str:
+        """回路図が合っているかを、PDFを上書きする前に確かめる(文面はユーザーと決めた。2026-12-27)。
+        first: このパソコンで初めて。戻り値: "ok" / "other"(別の回路図を選ぶ) / ""(やめる)。"""
+        holes, doc = self.settings.exclude_mounting_holes, self.doc
+        diff = doc.diff_parts(parts, index, lambda p: is_bom_target(p, holes))
         counts = "、".join(f"{label} {len(refs)} 個" for label, refs in (
-            ("増える部品", diff.added), ("消える部品", diff.removed), ("変わる部品", diff.changed)) if refs)
-        return QMessageBox.question(
-            self, "KiCad から更新",
-            f"この回路図から、回路図PDFを作り直します。{NL}{NL}回路図: {sch}{NL}PDF: {pdf}{NL}"
-            f"部品: {counts or '変わりません'}{NL}{NL}"
-            f"いまのPDFは上書きされ、元に戻せません。よろしいですか?{NL}(次からは確認せずに更新します)",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+            ("増える", diff.added), ("消える", diff.removed), ("変わる", diff.changed),
+            ("番号が入れ替わる", diff.renumbered)) if refs)
+        total = sum(is_bom_target(p, holes) for p in doc.sources[index].parts)
+        esc = html.escape
+        lines = []
+        if first:
+            name = f"「{esc(Path(doc.path).stem)}」" if doc.path else "この部品リスト"
+            board = f"の {esc(doc.sources[index].name)} " if len(doc.sources) > 1 else ""
+            lines += [f"{name}{board}を、このPCで KiCad から更新するのは初めてです。",
+                      "更新に使う回路図が合っているか、確かめてください。", ""]
+        lines += [f"回路図：<b>{esc(sch.name)}</b>", f"場所：{esc(str(sch.parent))}", f"更新するPDF：{esc(pdf.name)}",
+                  f"部品の変化：{counts or 'ありません'}"]
+        doubt = bool(diff.removed) and len(diff.removed) * 2 >= total
+        if doubt:
+            lines.append(f'<span style="color: {theme.color("danger")};"><b>今の部品の半分以上が消えます。'
+                         "違う回路図かもしれません。</b></span>")
+        lines += ["", f"{esc(pdf.name)} を、今の回路図の内容で上書きします。前のPDFは残りません。",
+                  "次からは確認せずに更新します。"]
+        box = QMessageBox(QMessageBox.Question, "KiCad から更新", "この回路図から更新します。これでよいですか？", parent=self)
+        box.setTextFormat(Qt.RichText)
+        box.setStyleSheet("QLabel#qt_msgbox_label { font-weight: bold; }")
+        box.setInformativeText("<br>".join(lines))
+        ok = box.addButton("これでよい", QMessageBox.AcceptRole)
+        other = box.addButton("別の回路図を選ぶ", QMessageBox.ActionRole)
+        box.setDefaultButton(other if doubt else ok)
+        box.setEscapeButton(box.addButton("キャンセル", QMessageBox.RejectRole))
+        box.exec()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        return "ok" if clicked is ok else "other" if clicked is other else ""
 
     def _run_busy(self, text: str, work):
         """時間のかかる処理を別のスレッドで行い、終わるまで待つ(画面は固まらない)。戻り値: (結果, エラー)。"""
@@ -2377,7 +2524,7 @@ class MainWindow(QMainWindow):
         if message:
             self.statusBar().showMessage(message, 4000)
 
-    # ================= 回路図PDFを追加する(複数の基板をまとめる) =================
+    # ================= 回路図を追加する(複数の基板をまとめる) =================
     def _choose_source(self, title: str, label: str, parent=None) -> int | None:
         """回路図PDF(基板)を選ぶ。1枚だけならそれ。やめたら None。"""
         sources = self.doc.sources if self.doc is not None else []
@@ -2392,18 +2539,28 @@ class MainWindow(QMainWindow):
         if self.doc is None:
             return
         paths, _ = QFileDialog.getOpenFileNames(
-            parent or self, "部品リストに追加する回路図PDFを選ぶ",
-            self.settings.last_pdf_dir or self.settings.last_dir, "回路図PDF (*.pdf)")
+            parent or self, "部品リストに追加する回路図を選ぶ", self.settings.last_pdf_dir or self.settings.last_dir,
+            f"回路図 (*{kicad_cli.SCH_SUFFIX} *.pdf);;KiCad の回路図 (*{kicad_cli.SCH_SUFFIX});;回路図PDF (*.pdf)")
         if paths:
             self.add_pdfs([Path(p) for p in paths], parent)
 
     def add_pdfs(self, paths: list[Path], parent=None):
-        """回路図PDFを、いまの部品リストに追加する。2枚以上になると、全部の部品に基板名が付く。
+        """回路図(.kicad_sch・PDF)を、いまの部品リストに追加する。2枚以上になると、全部の部品に基板名が付く。
         すでに入っているPDFは追加しない。Ctrl+Z で戻せる。"""
         if self.doc is None:
             return
-        before = self.doc.snapshot()
-        added, skipped, failed = [], [], []
+        added, skipped, failed, pdfs = [], [], [], []
+        for path in paths:  # KiCad の回路図は、先に全部PDFにする
+            if path.suffix.lower() == kicad_cli.SCH_SUFFIX:
+                root = str(kicad_cli.root_of(path))
+                linked = [self.settings.sch_paths.get(p, "") for p in [s.pdf for s in self.doc.sources] + list(map(str, pdfs))]
+                if any(x and _same_file(root, x) for x in linked):
+                    skipped.append(path.name)
+                    continue
+                path = self._pdf_from_sch(path, parent)
+            if path is not None:
+                pdfs.append(path)
+        before, paths = self.doc.snapshot(), pdfs
         for path in paths:
             if any(s.pdf and _same_file(path, s.pdf) for s in self.doc.sources):
                 skipped.append(path.name)
@@ -2417,20 +2574,21 @@ class MainWindow(QMainWindow):
                 failed.append(f"{path.name}: PDFの読み込みに失敗しました({ex})")
                 continue
             added.append(self.doc.add_source(path, parts))
+            self.doc.learn_uids(len(self.doc.sources) - 1, self._sch_parts.pop(str(path), []))
         if failed:
-            QMessageBox.warning(parent or self, "回路図PDFを追加できません", (NL * 2).join(failed))
+            QMessageBox.warning(parent or self, "回路図を追加できません", (NL * 2).join(failed))
         if skipped and not added:
-            QMessageBox.information(parent or self, "回路図PDFを追加",
-                                    "この部品リストにもう入っている回路図PDFです。" + NL
-                                    + "、".join(skipped))
+            QMessageBox.information(parent or self, "回路図を追加",
+                                    "この部品リストにもう入っている回路図です。" + NL + "、".join(skipped) + NL * 2
+                                    + "回路図の変更を取り込むときは、ツールバーの「KiCad から更新」を押してください。")
         if not added:
             return
         names = "、".join(s.name for s in added)
-        self._push_doc_state(f"回路図PDFを追加({names})", before)
+        self._push_doc_state(f"回路図を追加({names})", before)
         self.settings.last_pdf_dir = str(paths[-1].parent)
         self.settings.save()
         n = sum(len(s.parts) for s in added)
-        msg = f"回路図PDFを追加しました: {names}(部品 {n} 個)"
+        msg = f"回路図を追加しました: {names}(部品 {n} 個)"
         if len(self.doc.sources) > 1:
             msg += "。リファレンスの前に基板名が付きます"
         if skipped:
@@ -2462,7 +2620,7 @@ class MainWindow(QMainWindow):
         PDFのファイルそのものは消さない)。Ctrl+Z で戻せる。"""
         s = self.doc.sources[index]
         ans = QMessageBox.question(
-            parent or self, "回路図PDFを削除",
+            parent or self, "基板を削除",
             f"「{s.name}」({Path(s.pdf).name if s.pdf else '場所不明'})を部品リストから削除しますか?" + NL
             + f"この基板の部品 {len(s.parts)} 個と、その発注情報が一覧から消えます。" + NL
             + "(PDFのファイルそのものは消えません。削除したあとでも、Ctrl+Z(左上の ←)で戻せます)",
@@ -2471,11 +2629,11 @@ class MainWindow(QMainWindow):
             return
         before = self.doc.snapshot()
         self.doc.remove_source(index)
-        self._push_doc_state(f"回路図PDFを削除({s.name})", before)
+        self._push_doc_state(f"基板を削除({s.name})", before)
         self.statusBar().showMessage(f"「{s.name}」を部品リストから削除しました(Ctrl+Z で戻せます)", 6000)
 
     def show_sources(self):
-        """ツールバー・「ファイル」の「PDFを編集」。別ウィンドウ(開いたまま作業できる)。
+        """ツールバー・「ファイル」の「基板を編集」。別ウィンドウ(開いたまま作業できる)。
         開いていれば前に出す。閉じると消える(WA_DeleteOnClose)ので、消えたものは使わない。"""
         if self.doc is None:
             return
@@ -2614,7 +2772,7 @@ class MainWindow(QMainWindow):
 
     def show_hidden_parts(self):
         if self.doc is None:
-            QMessageBox.information(self, "非表示にした部品", "先に回路図PDFか部品リストを開いてください。")
+            QMessageBox.information(self, "非表示にした部品", "先に回路図か部品リストを開いてください。")
             return
         doc = self.doc
 
@@ -3608,7 +3766,7 @@ class MainWindow(QMainWindow):
     # ================= 書き出し =================
     def export_as(self, kind: str):
         if not self.lines or self.doc is None:
-            QMessageBox.information(self, "書き出し", "先に回路図PDFか部品リストを開いてください。")
+            QMessageBox.information(self, "書き出し", "先に回路図か部品リストを開いてください。")
             return
         stem = self.doc.stem
         filters = {"xlsx": "Excel (*.xlsx)", "csv": "CSV (*.csv)", "json": "JSON (*.json)"}
@@ -3631,7 +3789,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"書き出しました: {path}", 5000)
 
     def show_kicad_guide(self):
-        """点線の欄の「KiCadからPDFを取り込む方法」。開いたまま、KiItems や KiCad を操作できる。"""
+        """「ソフトを初めて使う人へ」のリンクから開く「KiCadからPDFを取り込む方法」。開いたまま、KiItems や KiCad を操作できる。"""
         win = getattr(self, "_kicad_guide", None)
         if win is None:
             win = self._kicad_guide = HelpDialog(self, KICAD_GUIDE_TITLE, KICAD_GUIDE_HTML, (560, 620))

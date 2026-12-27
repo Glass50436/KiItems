@@ -43,6 +43,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .appdirs import is_cloud_path  # noqa: F401  (ほかから sync.is_cloud_path で使う)
+from . import pdf_paths
 from .manual_parts import ManualPart
 from .models import Part
 from .project import EXTENSION, BomDocument, PdfSource
@@ -64,24 +65,29 @@ def side_dir(kbom_path: str | Path) -> Path:
 def doc_state(doc: BomDocument) -> dict:
     """比べやすい形にした部品リストの状態。"""
     return {
-        "sources": [_source_dict(s) for s in doc.sources],
+        "sources": [_source_dict(s, doc.path) for s in doc.sources],
         "rows": {r: dict(v) for r, v in doc.rows.items()},
         "hidden": sorted(set(doc.hidden)),
         "manual": {m.ref: m.to_dict() for m in doc.manual},
     }
 
 
-def _source_dict(s: PdfSource) -> dict:
-    return {"name": s.name, "pdf": s.pdf,
+def _source_dict(s: PdfSource, path: str) -> dict:
+    return {"name": s.name, "pdf": pdf_paths.to_ref(s.pdf, path),  # 完全な場所は書かない
+            **({"sch": ref} if (ref := pdf_paths.share_ref(s.sch, path)) else {}),
             "parts": [{"reference": p.reference, "value": p.value, "footprint": p.footprint,
-                       "page": p.page, "fields": p.fields} for p in s.parts]}
+                       "page": p.page, "fields": pdf_paths.safe_fields(p.fields),
+                       **({"id": p.uid} if p.uid else {})} for p in s.parts]}
 
 
-def _source_from(d: dict) -> PdfSource:
-    return PdfSource(str(d.get("name") or "基板"), str(d.get("pdf") or ""),
+def _source_from(d: dict, doc: BomDocument) -> PdfSource:
+    name = str(d.get("name") or "基板")
+    pdf = pdf_paths.from_ref(str(d.get("pdf") or ""), name, doc.path, [(s.name, s.pdf) for s in doc.sources])
+    return PdfSource(name, pdf,
                      [Part(reference=p.get("reference", ""), value=p.get("value", ""),
                            footprint=p.get("footprint", ""), fields=dict(p.get("fields") or {}),
-                           page=int(p.get("page", 1) or 1)) for p in d.get("parts") or []])
+                           page=int(p.get("page", 1) or 1), uid=str(p.get("id") or "")) for p in d.get("parts") or []],
+                     pdf_paths.from_share_ref(d.get("sch"), doc.path))
 
 
 def diff_ops(old: dict, new: dict) -> list[dict]:
@@ -129,7 +135,7 @@ def describe_op(op: dict) -> str:
     if kind == "manual":
         return f"追加した部品 {op.get('ref')}"
     if kind == "sources":
-        return "回路図PDFの一覧"
+        return "基板の一覧"
     return f"{op.get('ref')} の発注情報"
 
 
@@ -243,7 +249,7 @@ class SyncSession:
             if isinstance(v, dict):
                 doc.manual.append(ManualPart.from_dict(v))
         elif kind == "sources":
-            doc.sources = [_source_from(d) for d in op.get("v") or [] if isinstance(d, dict)]
+            doc.sources = [_source_from(d, doc) for d in op.get("v") or [] if isinstance(d, dict)]
         else:
             return False
         return True
@@ -263,6 +269,7 @@ class SyncSession:
             if op.get("u") == self.user_id:
                 self._last_t = max(self._last_t, float(op.get("t", 0)))
         self._last_state = doc_state(doc)
+        pdf_paths.remember(doc.path, doc.sources)
         backups = self.backups()
         self.last_backup = backups[-1].stat().st_mtime if backups else 0.0
 
@@ -275,6 +282,8 @@ class SyncSession:
         ops = diff_ops(self._last_state, new)
         if not ops:
             return 0
+        if any(op["op"] == "sources" for op in ops):
+            pdf_paths.remember(doc.path, doc.sources)
         lines = []
         for op in ops:
             t = self._now()

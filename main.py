@@ -46,8 +46,8 @@ def main():
     theme.set_mode(Settings.load().theme)
     w = MainWindow()
     w.show()
-    # python main.py 回路図.pdf / 部品リスト.kiitems
-    if len(sys.argv) > 1 and Path(sys.argv[1]).suffix.lower() in (".pdf", EXTENSION):
+    # python main.py 回路図.pdf / 回路図.kicad_sch / 部品リスト.kiitems
+    if len(sys.argv) > 1 and Path(sys.argv[1]).suffix.lower() in (".pdf", ".kicad_sch", EXTENSION):
         w.open_path(Path(sys.argv[1]))
     sys.exit(app.exec())
 

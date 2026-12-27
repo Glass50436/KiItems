@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
+from . import pdf_paths
 from .appdirs import config_dir
 from .models import OrderInfo
 from .project import BomDocument, NotProjectFileError
@@ -49,9 +50,9 @@ class Template:
 
     def load(self) -> BomDocument:
         """このテンプレートから作った、新しい部品リスト(まだ保存していない)。"""
-        doc = _strip(BomDocument.from_dict(self.document))
+        doc = _strip(BomDocument.from_dict(self.document, str(self.path)))
         for s in doc.sources:  # ほかのパソコンで登録したものは、PDFの場所が違う
-            if s.pdf and not _is_file(s.pdf):
+            if s.pdf and not (pdf_paths.is_located(s.pdf) and _is_file(s.pdf)):
                 s.pdf = ""
         doc.title = self.name
         return doc
@@ -110,10 +111,10 @@ def list_templates(team_dir: str) -> list[Template]:
 def save_template(doc: BomDocument, name: str, team_dir: str = "", user: str = "",
                   over: Template | None = None) -> Path:
     """部品リストをテンプレートとして登録する(もとの部品リストは変えない)。over: 上書きするテンプレート。"""
-    body = _strip(copy.deepcopy(doc)).to_dict(None)
+    path = over.path if over is not None else save_dir(team_dir) / f"{uuid.uuid4().hex}.json"
+    body = _strip(copy.deepcopy(doc)).to_dict(None, path=path)
     for key in ("readme", "overview"):
         body.pop(key, None)
-    path = over.path if over is not None else save_dir(team_dir) / f"{uuid.uuid4().hex}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {"schema": SCHEMA, "name": name, "saved": datetime.now().isoformat(timespec="seconds"),
             "user": user, "document": body}
@@ -125,4 +126,5 @@ def save_template(doc: BomDocument, name: str, team_dir: str = "", user: str = "
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    pdf_paths.remember(path, doc.sources)
     return path

@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .pdf_paths import is_located
 from .appdirs import is_cloud_path
 from .manual_parts import REF_PREFIX
 from .project import BomDocument, PdfSource
@@ -69,7 +70,7 @@ def _path_key(pdf: str) -> str:
 
 def _is_same_board(a: PdfSource, b: PdfSource) -> bool:
     """同じ基板か: 回路図PDFの場所が同じ、または部品が全部同じ。"""
-    if a.pdf and b.pdf and _path_key(a.pdf) == _path_key(b.pdf):
+    if is_located(a.pdf) and is_located(b.pdf) and _path_key(a.pdf) == _path_key(b.pdf):
         return True
 
     def parts(s):
@@ -109,7 +110,7 @@ def merge_documents(docs: list[BomDocument], skip: set[BoardRef] | None = None,
             if BoardRef(d, i) in skip:
                 continue
             new = PdfSource(out.unique_board_name(board_name(doc, i)), s.pdf,
-                            copy.deepcopy(s.parts))
+                            copy.deepcopy(s.parts), s.sch)
             out.sources.append(new)
             boards.append((BoardRef(d, i), new))
     number = 0

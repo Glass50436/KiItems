@@ -18,6 +18,12 @@ PDF = os.environ.get("BOM_TEST_PDF", "")
 
 
 @pytest.fixture(autouse=True)
+def _own_appdata(tmp_path_factory, monkeypatch):
+    """このパソコンの本物の設定(%APPDATA%/KiItems)を、テストで書き換えないようにする。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path_factory.mktemp("appdata")))
+
+
+@pytest.fixture(autouse=True)
 def _no_first_run_dialog(request, monkeypatch):
     """画面を作ると、0.3秒後に「初回の案内」が開く。前のテストの画面の案内が、あとのテストの途中で開いて
     止まらないように、案内そのもののテスト以外では出さない。"""
@@ -170,7 +176,7 @@ def test_project_roundtrip(tmp_path: Path):
 
     db2 = PartsDB(tmp_path / "db2.json")  # 部品DBを共有していない人が開いた場合
     doc2 = BomDocument.load(tmp_path / "a.kiitems")
-    assert doc2.path.endswith("a.kiitems") and doc2.source_pdf == "C:/x/a.pdf"
+    assert doc2.path.endswith("a.kiitems") and doc2.source_pdf == "a.pdf"  # 完全な場所は入れない
     assert doc2.hidden == ["J1"] and [m.ref for m in doc2.manual] == ["追加1"]
     assert len(doc2.parts) == 4  # 取り付け穴も保存しておく(設定で表示を切り替えるため)
     lines2, hit2 = doc2.build_lines(True, db2)
@@ -995,6 +1001,10 @@ def test_merge_same_board(tmp_path: Path):
               orders={"R1": OrderInfo(note="A")})
     b = _kbom(tmp_path / "b.kiitems", [("メイン", "H:/共有ドライブ/p.pdf", [("R1", "1k"), ("R2", "2k")])],
               orders={"R1": OrderInfo(note="B")})
+    for p, pdf in ((a, "G:\\共有ドライブ\\p.pdf"), (b, "H:/共有ドライブ/p.pdf")):  # 以前の版のファイル(完全な場所)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["sources"][0]["pdf"] = pdf
+        p.write_text(json.dumps(data), encoding="utf-8")
     docs = [load_for_merge(p) for p in (a, b)]
     assert find_same_boards(docs) == [[BoardRef(0, 0), BoardRef(1, 0)]]  # ドライブの文字だけ違う
     m = merge_documents(docs, skip={BoardRef(0, 0)})
@@ -1514,17 +1524,29 @@ def test_drop_area_fold(tmp_path: Path, monkeypatch):
     from bomapp.gui.main_window import MainWindow
     monkeypatch.setattr(MainWindow, "_first_run", lambda *a, **k: None)
     w = MainWindow()
-    assert not w.drop.isHidden()
+    board = BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/main.pdf")
+
+    def shown():
+        return not w.drop.isHidden(), w.act_drop_fold.isVisible()
+    assert shown() == (True, False)
+    w._set_document(board, None)
+    assert shown() == (True, True)
     w.btn_drop_fold.click()
-    assert w.drop.isHidden() and w.acceptDrops()  # ウィンドウへのドロップは使える
-    w._set_document(BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/main.pdf"), None)
-    assert w.drop.isHidden()
+    assert shown() == (False, True) and w.acceptDrops()  # ウィンドウへのドロップは使える
+    w._modified = False
+    w.new_document()  # 空の部品リストでは、折りたたまない(1.9.0)
+    assert shown() == (True, False)
+    w.doc.add_manual("ねじ", "M3", "その他")
+    w._rebuild_lines()
+    assert shown() == (False, True)
     w._modified = False
     w.close()
     w = MainWindow()
-    assert w.drop.isHidden()
+    assert shown() == (True, False)
+    w._set_document(board, None)
+    assert shown() == (False, True)
     w.btn_drop_fold.click()
-    assert not w.drop.isHidden()
+    assert shown() == (True, True)
     w._modified = False
     w.close()
 
@@ -1551,9 +1573,11 @@ def test_drop_area_is_tall_when_empty(tmp_path: Path, monkeypatch):
     assert 2.5 < tall / normal < 3.7
     w._modified = False
     w.new_document()
-    assert height() == tall
-    w._set_document(BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/main.pdf"), None)
-    assert height() == normal
+    assert height() == tall and "KiCad の回路図をここに" in w.drop.text()
+    w._set_document(BomDocument(parts=[Part("R1", "10k", "x")], source_pdf="C:/x/a&<b>.pdf"), None)
+    assert 2.5 < tall / height() < 3.7
+    first, second = w.drop.text().split("<br>")
+    assert first.startswith("<b>別の基板を追加するには") and "a&amp;&lt;b&gt;.pdf" in second  # 名前の記号も崩れない
     w._modified = False
     w.close()
 
@@ -1769,8 +1793,8 @@ def test_product_name(tmp_path: Path, monkeypatch):
     w.close()
 
 
-def test_kicad_guide_button(tmp_path: Path, monkeypatch):
-    """点線の欄の「KiCadからPDFを取り込む方法」: 説明だけが開き、PDFを選ぶ画面は出ない(1.2.0)。"""
+def test_kicad_guide(tmp_path: Path, monkeypatch):
+    """「KiCadからPDFを取り込む方法」: 点線の欄のボタンはなくし(1.9.0)、説明は開ける。"""
     monkeypatch.setenv("APPDATA", str(tmp_path))
     widgets = pytest.importorskip("PySide6.QtWidgets")
     from PySide6.QtCore import Qt
@@ -1783,12 +1807,12 @@ def test_kicad_guide_button(tmp_path: Path, monkeypatch):
     w = MainWindow()
     w.show()
     app.processEvents()
-    assert w.drop.btn_guide.x() >= w.drop.contentsRect().right()  # 案内の文に重ならない
-    QTest.mouseClick(w.drop.btn_guide, Qt.LeftButton)
+    assert w.drop.findChildren(widgets.QPushButton) == []
+    w.show_kicad_guide()
     assert w._kicad_guide.isVisible() and not w._kicad_guide.isModal() and opened == []
     assert "プロパティのポップアップを生成" in w._kicad_guide.text.toPlainText()
     QTest.mouseClick(w.drop, Qt.LeftButton, pos=w.drop.rect().center())
-    assert opened == [1]  # 欄のほかの場所は、今までどおり
+    assert opened == [1]
     w._modified = False
     w.close()
     app.processEvents()
@@ -2315,7 +2339,8 @@ def test_update_from_kicad(tmp_path: Path, monkeypatch):
         monkeypatch.setattr(m, "extract_parts_from_pdf", read)
     monkeypatch.setattr(kicad_cli, "export_pdf", fake_export)
     monkeypatch.setattr(kicad_cli, "find_cli", lambda: Path("kicad-cli.exe"))
-    pdf, sch = tmp_path / "main.pdf", tmp_path / "main.kicad_sch"
+    pdf, sch = tmp_path / "main.pdf", tmp_path / "KiCad" / "board.kicad_sch"  # 近くにないので、自動では見つからない
+    sch.parent.mkdir()
 
     def save(path, text, ago):
         path.write_text(text)
@@ -2327,8 +2352,7 @@ def test_update_from_kicad(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(w, "_show_diff", lambda *a: None)
     w._set_document(BomDocument(parts=read(pdf), source_pdf=str(pdf)), None)
     w.doc.set_row_order("R1", OrderInfo(note="メモ"))
-    answers, asked, warned, picks = [], [], [], []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answers.pop(0))
+    asked, warned, picks = [], [], []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
     monkeypatch.setattr(mw, "select_file", lambda p, t, start, *a: picks.append(start) or str(sch))
 
@@ -2349,18 +2373,19 @@ def test_update_from_kicad(tmp_path: Path, monkeypatch):
     told, press = [], ["キャンセル"]
 
     def fake_exec(box):
-        told.append(box.text() + box.informativeText())
+        (asked if "これでよいですか" in box.text() else told).append(box.text() + box.informativeText())
         next(b for b in box.buttons() if b.text() == press[0]).click()
+        press.pop(0)
     monkeypatch.setattr(QMessageBox, "exec", fake_exec)
     w.update_from_kicad()
     assert not picks and "main.pdf" in told[0] and ".kicad_sch" in told[0]
-    press[0] = "回路図を選ぶ…"
-    # 回路図を選び、上書きの前に確かめる。「いいえ」なら何も変えない
-    answers[:] = [QMessageBox.No]
+    # 回路図を選び、上書きの前に確かめる。キャンセルなら何も変えない
+    press[:] = ["回路図を選ぶ…", "キャンセル"]
     w.update_from_kicad()
-    assert picks == [str(sch)] and "増える部品 1 個" in asked[0]
+    assert picks == [str(tmp_path)] and "部品の変化：増える 1 個" in asked[0] and "この部品リストを、このPCで" in asked[0]
+    assert "board.kicad_sch" in asked[0] and "main.pdf を、今の回路図の内容で上書き" in asked[0]
     assert pdf.read_text() == "R1=1k R2=2k" and refs() == ["R1", "R2"] and not w.settings.sch_paths
-    answers[:] = [QMessageBox.Yes]
+    press[:] = ["回路図を選ぶ…", "これでよい"]
     w.update_from_kicad()
     assert pdf.read_text() == sch.read_text() and refs() == ["R1", "R2", "R3"]
     assert w.doc.rows["R1"]["note"] == "メモ" and look() == ""
@@ -2398,6 +2423,417 @@ def test_update_from_kicad(tmp_path: Path, monkeypatch):
     save(sch, "R1=5k", 0)
     w.update_from_kicad()
     assert "書き込めませんでした" in warned[1] and refs() == ["R1", "R2"]  # PDFを開いている
+    w._modified = False
+
+
+def _uid_doc(old: str, notes: str, tmp_path: Path):
+    """old: "R1=1k@a R2=1k@b"(番号=値@ID。/2012 でサイズ)。notes: "R1 R2"(メモに番号を入れる部品)。"""
+    from bomapp.core.project import BomDocument, PdfSource
+    doc = BomDocument(sources=[PdfSource("main", str(tmp_path / "m.pdf"), _uid_parts(old))])
+    for r in notes.split():
+        doc.set_row_order(r, OrderInfo(note=r, supplier="akizuki"))
+    return doc
+
+
+def _uid_parts(text: str) -> list[Part]:
+    fps = {"": "Resistor_SMD:R_0603_1608Metric", "2012": "Resistor_SMD:R_0805_2012Metric",
+           "hand": "Resistor_SMD:R_0603_1608Metric_Pad0.98x0.95mm_HandSolder"}
+    out = []
+    for word in text.split():
+        body, _, uid = word.partition("@")
+        ref, _, value = body.partition("=")
+        value, _, size = value.partition("/")
+        out.append(Part(ref, value, fps[size], uid=uid))
+    return out
+
+
+@pytest.mark.parametrize("old, notes, new, want, cleared", [
+    # 同じ値の入れ替わり。3つの順送り。番号の付け直し(減った部品もある)
+    ("R1=1k@a R2=1k@b", "R1 R2", "R1=1k@b R2=1k@a", {"R1": "R2", "R2": "R1"}, []),
+    ("R1=1k@a R2=1k@b", "R1", "R1=1k@b R2=1k@a", {"R2": "R1"}, []),
+    ("R1=1k@a R2=1k@b R3=1k@c", "R1 R2 R3", "R1=1k@c R2=1k@a R3=1k@b", {"R1": "R3", "R2": "R1", "R3": "R2"}, []),
+    ("R1=1k@a R2=1k@b R3=1k@c", "R1 R2 R3", "R1=1k@b R2=1k@c", {"R1": "R2", "R2": "R3"}, []),
+    # 番号が変わって、前の番号に同じ値の新しい部品ができた
+    ("R1=1k@a", "R1", "R1=1k@n R7=1k@a", {"R7": "R1"}, []),
+    # 値かサイズが変わったら、ID が同じでも消す。番号も変わったときも同じ
+    ("R1=1k@a", "R1", "R1=2k@a", {}, ["R1"]),
+    ("R1=1k@a", "R1", "R1=1k/2012@a", {}, ["R1"]),
+    ("R1=1k@a", "R1", "R5=2k@a", {}, ["R5"]),
+    ("R1=1k@a", "R1", "R1=2k@a R9=1k@n", {}, ["R1"]),
+    # 番号とフットプリントが変わっても、サイズが同じなら引き継ぐ
+    ("R1=1k@a", "R1", "R5=1k/hand@a", {"R5": "R1"}, []),
+    # 置き直した(ID だけが変わった)・ID がない: 今までの見分け方
+    ("R1=1k@a", "R1", "R1=1k@n", {"R1": "R1"}, []),
+    ("R1=1k@a R2=2k@b", "R1 R2", "R1=2k R2=1k", {"R1": "R2", "R2": "R1"}, []),
+    ("R1=1k R2=1k", "R1 R2", "R1=1k@b R2=1k@a", {"R1": "R1", "R2": "R2"}, []),
+    # ID が重なっているときは使わない
+    ("R1=1k@a R2=1k@a", "R1 R2", "R1=1k@a R2=1k@a", {"R1": "R1", "R2": "R2"}, []),
+])
+def test_uid_carries_orders(old, notes, new, want, cleared, tmp_path: Path):
+    """KiCad の部品の ID で、番号が変わっても発注情報が部品に付いていく(1.9.0)。"""
+    doc = _uid_doc(old, notes, tmp_path)
+    diff = doc.replace_source(0, _uid_parts(new), tmp_path / "m.pdf")
+    assert {r: v["note"] for r, v in doc.rows.items() if v.get("note")} == want
+    assert diff.cleared == cleared
+    assert diff.removed == (["R1"] if new in ("R1=1k@b R2=1k@c", "R5=2k@a") else [])  # なくなったのは、前の R1
+
+
+def test_uid_saved_and_noticed(tmp_path: Path):
+    """ID は部品リストと共有の記録に入る。影響のない入れ替わりは知らせない。非表示も部品に付いていく。"""
+    from bomapp.core.kicad_cli import read_uids, set_uids
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import doc_state
+    doc = _uid_doc("R1=1k@a R2=1k@b", "", tmp_path)
+    swap = _uid_parts("R1=1k@b R2=1k@a")
+    assert doc.diff_parts(swap).is_empty  # どちらにも情報がない
+    doc.hide(["R1"])
+    diff = doc.diff_parts(swap)
+    assert sorted(diff.renumbered) == [("R1", "R2"), ("R2", "R1")] and not diff.is_empty
+    doc.replace_source(0, swap, tmp_path / "m.pdf")
+    assert doc.hidden == ["R2"] and doc.diff_parts(swap).is_empty
+    doc.save(tmp_path / "a.kiitems", None)
+    assert [p.uid for p in BomDocument.load(tmp_path / "a.kiitems").sources[0].parts] == ["b", "a"]
+    assert [p["id"] for p in doc_state(doc)["sources"][0]["parts"]] == ["b", "a"]
+    assert not doc.learn_uids(0, _uid_parts("R1=1k R2=1k")) and doc.learn_uids(0, _uid_parts("R1=1k@z R2=1k@a"))
+
+    def comp(ref, sheet, *own):
+        return f'<comp ref="{ref}"><sheetpath names="/" tstamps="{sheet}"/><tstamps>{" ".join(own)}</tstamps></comp>'
+    net = tmp_path / "n.xml"
+    net.write_text("<export><components>" + comp("R1", "/a/", "u1") + comp("R2", "/b/", "u1") + comp("U1", "/", "x", "y")
+                   + comp("R?", "/", "p") + comp("R?", "/", "q") + "</components></export>", encoding="utf-8")
+    uids = read_uids(net)
+    assert set(uids) == {"R1", "R2", "U1"} and len(set(uids.values())) == 3  # 同じシートを2回使っても別の部品
+    parts = [Part(r, "x") for r in ("R1", "U1A", "U1B", "R9")]
+    set_uids(parts, uids)
+    assert len({p.uid for p in parts}) == 4 and parts[3].uid == ""
+
+
+def test_sch_found_without_picking(tmp_path: Path, monkeypatch):
+    """「KiCad から更新」(1.9.0): 1人が使えば、共有しているほかの人は回路図を選ばなくてよい。最初の1回は確かめる。"""
+    import os
+    import shutil
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from bomapp.core import kicad_cli, pdf_watch
+    from bomapp.core.config import Settings
+    from bomapp.core.project import BomDocument, PdfSource
+    from bomapp.core.sync import side_dir
+    from bomapp.gui import main_window as mw
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+
+    def read(path, exclude_mounting_holes=True):
+        words = Path(path).read_text().split()
+        return [Part(*x.split("="), "Resistor_SMD:R_0603_1608Metric") for x in words]
+
+    def fake_export(cli, src, out):
+        if "BAD" in src.read_text():
+            raise kicad_cli.KicadCliError("読めません")
+        out.write_text(src.read_text())
+    for m in (mw, pdf_watch, kicad_cli):
+        monkeypatch.setattr(m, "extract_parts_from_pdf", read)
+    monkeypatch.setattr(kicad_cli, "export_pdf", fake_export)
+    monkeypatch.setattr(kicad_cli, "find_cli", lambda: Path("kicad-cli.exe"))
+    monkeypatch.setattr(mw.MainWindow, "_show_diff", lambda *a: None)
+    asked, press, picks, warned = [], [], [], []
+
+    def fake_exec(box):
+        asked.append(box.text() + box.informativeText())
+        next(b for b in box.buttons() if b.text() == press[0]).click()
+        press.pop(0)
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    monkeypatch.setattr(mw, "select_file", lambda *a: str(picks.pop(0)))
+    homes = {u: tmp_path / u / "マイドライブ" for u in "AB"}
+    for home in homes.values():
+        for d in ("図面", "KiCad/x", "リスト"):
+            (home / d).mkdir(parents=True)
+        (home / "図面" / "main.pdf").write_text("R1=1k R2=2k")
+        (home / "KiCad" / "x" / "board.kicad_sch").write_text("R1=1k R2=2k R3=3k")
+    lists = {u: homes[u] / "リスト" / "p.kiitems" for u in "AB"}
+
+    def pc(u):
+        monkeypatch.setenv("APPDATA", str(tmp_path / f"appdata{u}"))
+        s = Settings.load()
+        s.user_name = u
+        s.save()
+        return mw.MainWindow()
+
+    def refs(w):
+        return sorted(r for line in w.lines for r in line.references)
+    # A: 前の版で回路図を選んであれば、保存したときに位置が部品リストに入る
+    w = pc("A")
+    pdf, sch = homes["A"] / "図面" / "main.pdf", homes["A"] / "KiCad" / "x" / "board.kicad_sch"
+    w.settings.sch_paths[str(pdf)] = str(sch)
+    w.settings.save()
+    w._set_document(BomDocument(sources=[PdfSource("main", str(pdf), read(pdf))]), None)
+    assert w._write(lists["A"])
+    text = lists["A"].read_text(encoding="utf-8")
+    assert json.loads(text)["sources"][0]["sch"] == "../KiCad/x/board.kicad_sch" and tmp_path.name not in text
+    w.close()
+
+    # B: 選ばずに、確認だけ。次からは確認も出ない
+    shutil.copy(lists["A"], lists["B"])
+    w = pc("B")
+    assert w.open_path(lists["B"]) and w.session is not None
+    b_pdf, b_sch = homes["B"] / "図面" / "main.pdf", homes["B"] / "KiCad" / "x" / "board.kicad_sch"
+    assert w._watched_schs(w.doc.sources[0]) == [str(b_sch)]  # 保存されたら、B にも知らせる
+    press[:] = ["これでよい"]
+    w.update_from_kicad()
+    assert "「p」を、このPCで KiCad から更新するのは初めてです" in asked[0] and str(b_sch.parent) in asked[0]
+    assert "半分以上" not in asked[0] and refs(w) == ["R1", "R2", "R3"] and b_pdf.read_text() == b_sch.read_text()
+    assert Settings.load().sch_paths == {str(b_pdf): str(b_sch)}
+    b_sch.write_text("R1=1k")
+    w.update_from_kicad()
+    assert len(asked) == 1 and refs(w) == ["R1"]
+
+    # 選び直し: 必ず確かめる。違う回路図らしければ注意する。「別の回路図を選ぶ」で選び直せる
+    wrong, right = homes["B"] / "KiCad" / "wrong.kicad_sch", homes["B"] / "KiCad" / "new.kicad_sch"
+    wrong.write_text("U1=IC"), right.write_text("R1=1k R4=4k")
+    picks[:], press[:] = [wrong, right], ["別の回路図を選ぶ", "これでよい"]
+    w.update_from_kicad(repick=True)
+    assert "半分以上" in asked[1] and "半分以上" not in asked[2] and "初めて" not in asked[1] + asked[2]
+    assert refs(w) == ["R1", "R4"] and w._autosave()
+    log = "".join(f.read_text(encoding="utf-8") for f in (side_dir(lists["B"]) / "edits").glob("*.jsonl"))
+    assert "../KiCad/new.kicad_sch" in log and tmp_path.name not in log
+    w.undo_stack.undo()
+    assert refs(w) == ["R1"] and w.doc.sources[0].sch == str(right)  # 戻しても、回路図の位置は残る
+    w.close()
+
+    # 位置が入っていない部品リスト: PDFの近くから探す。読めなければ選んでもらう
+    w = pc("C")
+    home = tmp_path / "C"
+    home.mkdir()
+    (home / "main.pdf").write_text("R1=1k")
+    (home / "main.kicad_sch").write_text("BAD")
+    w._set_document(BomDocument(sources=[PdfSource("main", str(home / "main.pdf"), read(home / "main.pdf")),
+                                         PdfSource("<b>", str(home / "b.pdf"), [])]), None)
+    n = len(asked)
+    picks[:], press[:] = [right], ["キャンセル"]
+    w.update_from_kicad(0)
+    assert len(warned) == 1 and "この部品リストの main を、このPCで" in asked[n] and not w.settings.sch_paths
+    (home / "main.kicad_sch").write_text("R1=1k R2=2k")
+    press[:] = ["これでよい"]
+    w.update_from_kicad(0)
+    assert refs(w) == ["main:R1", "main:R2"]
+    # 自分のパソコンの中だけの回路図は、位置を入れない
+    w.doc.sources[0].sch = str(sch)
+    assert w._write(home / "c.kiitems")
+    assert "board" not in (home / "c.kiitems").read_text(encoding="utf-8")
+    w._modified = False
+    w.close()
+
+
+def test_pdf_path_not_in_file(tmp_path: Path, monkeypatch):
+    """部品リストに、回路図PDFの完全な場所を入れない(1.9.0)。自分のパソコンでは今までどおり見つかる。"""
+    import shutil
+    from bomapp.core import pdf_paths, templates
+    from bomapp.core.project import BomDocument, PdfSource
+    from bomapp.core.sync import make_backup, side_dir
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    work, other = tmp_path / "work", tmp_path / "secret"
+    (work / "回路図").mkdir(parents=True), other.mkdir()
+    near, far = work / "回路図" / "near.pdf", other / "far.pdf"
+    near.write_text("x"), far.write_text("x")
+    part = [Part("R1", "1k", "R_0603")]
+    doc = BomDocument(sources=[PdfSource("近い", str(near), part), PdfSource("遠い", str(far), part)])
+    path = work / "a.kiitems"
+
+    def pdfs(p):
+        return [s.pdf for s in BomDocument.load(p).sources]
+    doc.save(path, None)
+    text = path.read_text(encoding="utf-8")
+    assert [s["pdf"] for s in json.loads(text)["sources"]] == ["./回路図/near.pdf", "far.pdf"]
+    assert tmp_path.name not in text and "secret" not in text
+    assert [s.pdf for s in doc.sources] == pdfs(path) == [str(near), str(far)]  # 自分のパソコン
+    make_backup(doc, side_dir(path) / "backups", force=True)  # バックアップも、もとの部品リストから見る
+    backup = next((side_dir(path) / "backups").glob("*.kiitems"))
+    assert "secret" not in backup.read_text(encoding="utf-8") and pdfs(backup) == [str(near), str(far)]
+    t = templates.save_template(doc, "型")
+    assert "secret" not in t.read_text(encoding="utf-8")
+    assert [s.pdf for s in templates.list_templates("")[0].load().sources] == [str(near), str(far)]
+
+    # 渡した相手: 部品リストから見た位置なら見つかる。ほかはファイル名だけで、保存し直しても変わらない
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata2"))
+    there = tmp_path / "友人"
+    shutil.copytree(work, there)
+    got = BomDocument.load(there / "a.kiitems")
+    assert [s.pdf for s in got.sources] == [str(there / "回路図" / "near.pdf"), "far.pdf"]
+    assert not pdf_paths.is_located("far.pdf")
+    got.save(there / "a.kiitems", None)
+    assert (there / "a.kiitems").read_text(encoding="utf-8").count("far.pdf") == 1
+    (there / "far.pdf").write_text("x")  # 部品リストと同じフォルダに置けば見つかる
+    assert pdfs(there / "a.kiitems")[1] == str(there / "far.pdf")
+
+    # 以前の版のファイル(完全な場所): そのまま開け、保存し直すと消える。元のパソコンでは場所を忘れない
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata3"))
+    data = json.loads(text)
+    data["sources"][1]["pdf"] = data["source_pdf"] = str(far)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    old = BomDocument.load(path)
+    assert old.sources[1].pdf == str(far)
+    old.save(path, None)
+    assert "secret" not in path.read_text(encoding="utf-8") and pdfs(path)[1] == str(far)
+
+
+def test_hide_folders_in_fields(tmp_path: Path):
+    """KiCad の項目に書いたパソコンの中の場所は、保存するときにファイル名だけにする(1.9.0)。URL は変えない。"""
+    from bomapp.core.pdf_paths import hide_folders
+    from bomapp.core.project import BomDocument
+    from bomapp.core.sync import doc_state
+    for before, after in {
+        r"C:\Users\taro\My Docs\a b.pdf": "a b.pdf", "C:/Users/taro/a.pdf": "a.pdf", r"D:\a.pdf": "a.pdf",
+        "file:///C:/Users/taro/a.pdf": "a.pdf", "file:///home/taro/a.pdf": "a.pdf", "/Users/taro/x/a.pdf": "a.pdf",
+        r"\\server\share\taro\a.pdf": "a.pdf", r"資料は C:\Users\taro\a.pdf です": "資料は a.pdf です",
+    }.items():
+        assert hide_folders(before) == after, before
+    for same in ("https://example.com/home/taro/a.pdf", "http://a.jp/C:/x/a.pdf", "kicad-embed://a.pdf", "~", "",
+                 "${KIPRJMOD}/docs/a.pdf", "1/4W 5%", "I/O: 3.3V/5V", "SOT-23-5", "https://a.jp/Users/b/"):
+        assert hide_folders(same) == same
+    path = r"C:\Users\taro\ds\a.pdf"
+    part = Part("U1", "IC", "SO", {"Datasheet": path, "Description": f"説明 {path}", "MPN": "X-1"})
+    doc = BomDocument(parts=[part], source_pdf="")
+    doc.save(tmp_path / "a.kiitems", None)
+    text = (tmp_path / "a.kiitems").read_text(encoding="utf-8")
+    assert "taro" not in text and "taro" not in json.dumps(doc_state(doc))
+    fields = BomDocument.load(tmp_path / "a.kiitems").sources[0].parts[0].fields
+    assert fields == {"Datasheet": "a.pdf", "Description": "説明 a.pdf", "MPN": "X-1"}
+    assert part.fields["Datasheet"] == path  # 開いている部品リストは変えない
+
+
+def test_pdf_path_shared(tmp_path: Path, monkeypatch):
+    """共有モード: ドライブの文字が違う2人でも、共有ドライブの中のPDFが見つかる。編集の記録に完全な場所を書かない。"""
+    import shutil
+    from bomapp.core.project import BomDocument, PdfSource
+    from bomapp.core.sync import SyncSession, side_dir
+    fp = "R_0603"
+    homes = {u: tmp_path / u / "マイドライブ" for u in "AB"}
+    for u, home in homes.items():
+        (home / "図面").mkdir(parents=True), (home / "リスト").mkdir()
+        (home / "図面" / "main.pdf").write_text("x"), (tmp_path / u / "自分用").mkdir()
+    lists = {u: homes[u] / "リスト" / "p.kiitems" for u in "AB"}
+    private = tmp_path / "A" / "自分用" / "motor.pdf"
+    private.write_text("x")
+
+    def pc(u):
+        monkeypatch.setenv("APPDATA", str(tmp_path / f"appdata{u}"))
+
+    def sync():  # Google ドライブの代わり
+        for a, b in ("AB", "BA"):
+            src = side_dir(lists[a]) / "edits" / f"u{a}.jsonl"
+            if src.exists():
+                shutil.copy(src, side_dir(lists[b]) / "edits")
+    pc("A")
+    a = BomDocument(sources=[PdfSource("main", str(homes["A"] / "図面" / "main.pdf"), [Part("R1", "1k", fp)])])
+    a.save(lists["A"], None)
+    shutil.copy(lists["A"], lists["B"])
+    sa = SyncSession(lists["A"], "uA", "A")
+    sa.start(a)
+    pc("B")
+    b = BomDocument.load(lists["B"])
+    sb = SyncSession(lists["B"], "uB", "B")
+    sb.start(b)
+    assert b.sources[0].pdf == str(homes["B"] / "図面" / "main.pdf")
+    # A が、自分のパソコンにしかないPDFを足す
+    pc("A")
+    a.add_source(private, [Part("R1", "5k", fp)])
+    assert sa.record_local(a) >= 1
+    sync()
+    log = (side_dir(lists["A"]) / "edits" / "uA.jsonl").read_text(encoding="utf-8")
+    assert "../図面/main.pdf" in log and "自分用" not in log and str(tmp_path.name) not in log
+    pc("B")
+    assert sb.poll(b)[0] and [s.pdf for s in b.sources] == [str(homes["B"] / "図面" / "main.pdf"), "motor.pdf"]
+    assert sb.record_local(b) == 0  # 場所の見え方が違うだけでは、記録を書かない
+    # B が基板名を変えても、A の手元のPDFの場所は残る
+    b.rename_source(0, "主基板")
+    assert sb.record_local(b) >= 1
+    sync()
+    pc("A")
+    assert sa.poll(a)[0]
+    assert [(s.name, s.pdf) for s in a.sources] == [
+        ("主基板", str(homes["A"] / "図面" / "main.pdf")), (a.sources[1].name, str(private))]
+    again = BomDocument.load(lists["A"])  # A が開き直しても見つかる
+    SyncSession(lists["A"], "uA", "A").start(again)
+    assert again.sources[1].pdf == str(private)
+
+
+def test_import_kicad_sch(tmp_path: Path, monkeypatch):
+    """.kicad_sch を取り込む(1.9.0): 同じフォルダにPDFを作り、部品リストを作る・追加する。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+    from bomapp.core import kicad_cli, pdf_watch, project
+    from bomapp.gui import main_window as mw
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+
+    def read(path, exclude_mounting_holes=True):
+        words = [x for x in Path(path).read_text().split() if "=" in x]
+        return [Part(*x.split("="), "Resistor_SMD:R_0603_1608Metric") for x in words]
+
+    def fake_export(cli, src, out):
+        if "BAD" in src.read_text():
+            raise kicad_cli.KicadCliError("回路図の読み込みに失敗しました")
+        out.write_text(src.read_text())
+    for m in (mw, pdf_watch, kicad_cli, project):
+        monkeypatch.setattr(m, "extract_parts_from_pdf", read)
+    monkeypatch.setattr(kicad_cli, "export_pdf", fake_export)
+    monkeypatch.setattr(kicad_cli, "find_cli", lambda: None)
+    told, press, answers, asked = [], [], [], []
+
+    def fake_exec(box):
+        told.append(box.text())
+        next(b for b in box.buttons() if b.text() == press[0]).click()
+        press.pop(0)
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: told.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: told.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answers.pop(0))
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    (a / "main.kicad_pro").write_text("")
+    (a / "main.kicad_sch").write_text('R1=1k R2=2k (property "Sheetfile" "sub.kicad_sch"')
+    (a / "sub.kicad_sch").write_text("R2=2k")
+    (b / "motor.kicad_sch").write_text("R1=5k")
+    w = mw.MainWindow()
+
+    def refs():
+        return sorted(r for line in w.lines for r in line.references)
+    assert not w.open_path(a / "main.kicad_sch") and "KiCad が必要" in told.pop()  # KiCad がない
+    monkeypatch.setattr(kicad_cli, "find_cli", lambda: Path("kicad-cli.exe"))
+    # 新しい部品リスト。元の回路図も覚える。シートを選んだら、一番上の回路図を使うか聞く
+    answers[:] = [QMessageBox.Yes]
+    assert w.open_path(a / "sub.kicad_sch") and "main.kicad_sch の中のシート" in asked[0]
+    pdf = a / "main.pdf"
+    assert refs() == ["R1", "R2"] and w.doc.source_pdf == str(pdf) and pdf.is_file()
+    assert mw.Settings.load().sch_paths == {str(pdf): str(a / "main.kicad_sch")}
+    # まとめてドロップしても、シートは別に取り込まない
+    files = [a / "sub.kicad_sch", a / "main.kicad_sch", b / "motor.kicad_sch"]
+    assert kicad_cli.drop_sheets(files) == files[1:]
+    # 同じ名前のPDFがあれば聞く: キャンセル・別の名前・上書き
+    mine = b / "motor.pdf"
+    mine.write_text("R9=9k")
+    press[:] = ["キャンセル"]
+    w.add_pdfs([b / "motor.kicad_sch"])
+    assert len(w.doc.sources) == 1 and mine.read_text() == "R9=9k" and "motor.pdf がもう" in told.pop()
+    press[:] = ["別の名前で作る…"]
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda p, t, start, f: (start, f))
+    w.add_pdfs([a / "main.kicad_sch", b / "motor.kicad_sch"])  # main はもう入っている
+    assert [s.pdf for s in w.doc.sources] == [str(pdf), str(b / "motor_2.pdf")] and mine.read_text() == "R9=9k"
+    assert refs() == ["main:R1", "main:R2", "motor_2:R1"]
+    w.undo_stack.undo()
+    assert refs() == ["R1", "R2"]
+    told.clear()
+    press[:] = ["上書きする"]
+    w.add_pdfs([b / "motor.kicad_sch"])
+    assert mine.read_text() == "R1=5k" and len(told) == 1
+    w._modified = False
+    assert w.open_path(b / "motor.kicad_sch") and len(told) == 1  # KiItems が作ったPDFなら、聞かずに作り直す
+    # 読めない回路図・もう入っている回路図: 何も変えない
+    w.add_pdfs([b / "motor.kicad_sch"])
+    assert "もう入っている" in told[-1] and len(w.doc.sources) == 1
+    (b / "bad.kicad_sch").write_text("BAD")
+    assert not w.open_path(b / "bad.kicad_sch") and "作れませんでした" in told[-1]
+    assert not (b / "bad.pdf").exists() and refs() == ["R1"]
     w._modified = False
 
 
@@ -2574,7 +3010,7 @@ def test_start_guide(tmp_path: Path, monkeypatch):
     guide = w._start_guide
     text = guide.text.toPlainText()
     for name in (w.btn_input_url.text(), w.btn_register.text(), w.btn_pick.text(), w.act_db_edit.iconText(),
-                 w.act_db_fill.iconText(), w.search_buttons["akizuki"].text()):
+                 w.act_db_fill.iconText(), w.act_kicad.iconText(), w.search_buttons["akizuki"].text()):
         assert f"「{name}」" in text, name
     links = re.findall(r'href="([^"]+)"', help_dialog.START_HTML)
     assert links == ["kiitems:kicad", "kiitems:help"]

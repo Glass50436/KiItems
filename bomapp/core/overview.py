@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from .pdf_paths import hide_folders
 from .grouping import line_category, natural_key
 from .models import BomLine, split_by_order
 from .suppliers import supplier_name
@@ -18,7 +19,7 @@ README = [
     "「必要数」は買う数(手で入力)、「在庫数」は手元にある数(手で入力)、「小計」は 単価×必要数 です。",
     "overview の部品に書かれていない項目は、未入力です。0 という意味ではありません。",
     "「名前」は回路図の値か、使う人が付けた名前です。「商品名」は、お店での商品のタイトルや説明です。",
-    "「リファレンス」は回路図の部品番号です(R=抵抗、C=コンデンサー など)。回路図PDFが2枚以上のときは「基板名:R1」の形です。"
+    "「リファレンス」は回路図の部品番号です(R=抵抗、C=コンデンサー など)。基板が2枚以上のときは「基板名:R1」の形です。"
     "「追加1」などは、回路図になく手で追加した部品です。",
     "overview には、非表示にした部品(hidden)を入れていません。KiItems の設定によっては、取り付け穴も入れていません。",
     "sources・manual・hidden・rows は KiItems が読むもとのデータです。rows は部品番号ごとの発注情報で、"
@@ -48,7 +49,7 @@ def _item(line: BomLine) -> dict:
         "フットプリント": line.footprint,
         "メーカー": line.manufacturer,
         "メーカー型番": line.mpn,
-        "説明": line.description,
+        "説明": hide_folders(line.description),
         "発注先": supplier_name(o.supplier) if o.supplier else "",
         "品番": o.part_no,
         "単価(円)": _number(o.unit_price) if o.unit_price is not None else None,
