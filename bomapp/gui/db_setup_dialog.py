@@ -2,7 +2,7 @@
 
 アプリを入れたばかりの人は、部品ライブラリの場所が決まっていない(ユーザーの要望)。
 ここで、Google ドライブにあるチームの部品ライブラリに参加するか、このパソコンだけで使うかを選ぶ。
-選んだ結果は choice()(JOIN / LOCAL / FILE / LATER)。実際の設定はメインウィンドウが行う。
+選んだ結果は choice()(JOIN / NEW / LOCAL / FILE / LATER)。実際の設定はメインウィンドウが行う。
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
 from .theme import set_style
 
-JOIN, LOCAL, FILE, LATER = "join", "local", "file", "later"
+JOIN, NEW, LOCAL, FILE, LATER = "join", "new", "local", "file", "later"
 
 GUIDE = (
     "<b>部品ライブラリ</b>は、よく使う部品の発注先・販売コード・単価などを登録しておく場所です"
@@ -53,9 +53,11 @@ class DbSetupDialog(QDialog):
             lay.addWidget(b)
 
         button("Google ドライブの部品ライブラリに参加する…",
-               "チームの共有フォルダ(例: G:\\共有ドライブ\\チーム名\\KiItems)を選びます。\n"
-               "そこに部品ライブラリがなければ、新しく作ります。発注先の一覧もチームで共有します",
-               JOIN, primary=True)
+               "チームの共有フォルダにある、部品ライブラリのファイル(.json)を選びます。\n"
+               "発注先の一覧もチームで共有します", JOIN, primary=True)
+        button("Google ドライブに部品ライブラリを新しく作る…",
+               "チームの共有フォルダ(例: G:\\共有ドライブ\\チーム名\\KiItems)を選び、そこに作ります。\n"
+               "メンバーは「参加する」で、そのファイルを選ぶと使えます", NEW)
         button("このパソコンだけで使う",
                "部品ライブラリを、このパソコンの %APPDATA%\\KiItems に作ります(ほかの人とは共有しません)",
                LOCAL)

@@ -37,7 +37,7 @@ from ..core.akizuki import AkizukiError, fetch_product, is_akizuki_url, is_produ
 from ..core.digikey import DigiKeyClient, DigiKeyError, is_digikey_url, product_number_from_url
 from ..core.sync import SyncSession, is_cloud_path, make_backup, side_dir
 from ..core import file_assoc, team, updater
-from ..core.appdirs import config_dir
+from ..core.appdirs import cloud_start, config_dir
 from ..core import pdf_paths
 from ..core.pdf_paths import is_located
 from ..core.partsdb import default_db_path, filled_from, has_order
@@ -79,7 +79,7 @@ from .icons import action_icon, write_file_icon, BUTTON_ICON_SIZE
 from .digikey_dialog import DigiKeyDialog
 from .share_dialog import ShareDialog
 from .about_dialog import AboutDialog
-from .db_setup_dialog import DbSetupDialog, JOIN, LOCAL, FILE
+from .db_setup_dialog import DbSetupDialog, JOIN, NEW, LOCAL, FILE
 
 SOURCE_SUFFIXES = (kicad_cli.SCH_SUFFIX, ".pdf")  # 部品を読めるファイル(.kicad_sch は、PDFを作って読む)
 OPEN_FILTER = (f"部品リスト・回路図 (*{EXTENSION} *{kicad_cli.SCH_SUFFIX} *.pdf);;"
@@ -3112,30 +3112,41 @@ class MainWindow(QMainWindow):
         dlg.exec()
         choice = dlg.choice()
         s = self.settings
-        if choice == JOIN:
-            start = s.team_dir or ("G:\\" if Path("G:/").exists() else "")
-            folder = QFileDialog.getExistingDirectory(
-                self, "チームの共有フォルダ(部品ライブラリのあるフォルダ)を選ぶ", start)
+        if choice in (JOIN, NEW):
+            start = s.team_dir if s.team_dir and Path(s.team_dir).is_dir() else cloud_start()
+        if choice == JOIN:  # ファイルを選ぶ(フォルダを選ぶ画面にはファイルが出ず、あるかどうか分からないため)
+            path = QFileDialog.getOpenFileName(
+                self, "チームの部品ライブラリのファイルを選ぶ", start, "部品ライブラリ (*.json)")[0]
+            if not path:
+                return
+            if not team.is_library(path):
+                QMessageBox.warning(self, "部品ライブラリ",
+                                    f"これは部品ライブラリのファイルではないか、読めませんでした。{NL}{path}{NL * 2}"
+                                    "部品ライブラリの場所は変えていません。")
+                return
+            self._join_team(str(Path(path).parent), Path(path))
+        elif choice == NEW:
+            folder = QFileDialog.getExistingDirectory(self, "部品ライブラリを作る共有フォルダを選ぶ", start)
             if not folder:
                 return
-            has_db = team.team_db_path(folder).exists() or Path(
-                str(team.team_db_path(folder)) + "_KiItems").exists()
-            if not has_db:
+            found = team.find_libraries(folder)
+            if found:
                 ans = QMessageBox.question(
                     self, "部品ライブラリ",
-                    f"このフォルダには、まだ部品ライブラリがありません。\n{folder}\n\n"
-                    "ここに新しく作りますか?(メンバーは、このフォルダを選ぶと参加できます)",
+                    f"このフォルダには、もう部品ライブラリがあります。{NL}{folder}{NL * 2}"
+                    f"{NL.join('・' + p.name for p in found)}{NL * 2}新しく作らずに、これに参加しますか?",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
                 if ans != QMessageBox.Yes:
                     return
-            messages = self._apply_team_dir(folder)
-            if messages is None:
-                return
-            if not is_cloud_path(folder):
-                messages.append("※ このフォルダは Google ドライブの中ではないようです。"
-                                "ほかの人と共有するには、Google ドライブの共有フォルダを選んでください。")
-            self._after_db_change(("部品ライブラリに参加しました。" if has_db
-                                   else "部品ライブラリを新しく作りました。") + NL + NL.join(messages))
+            else:
+                ans = QMessageBox.question(
+                    self, "部品ライブラリ",
+                    f"このフォルダには、まだ部品ライブラリがありません。\n{folder}\n\n"
+                    "ここに新しく作りますか?(メンバーは「参加する」で、できたファイルを選びます)",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+                if ans != QMessageBox.Yes:
+                    return
+            self._join_team(folder)
         elif choice == LOCAL:
             s.team_dir = ""
             s.db_path = str(default_db_path())
@@ -3148,6 +3159,30 @@ class MainWindow(QMainWindow):
         elif choice == FILE:
             self.change_db_path()
 
+    def _join_team(self, folder: str, library: Path | None = None):
+        """チームの共有フォルダの部品ライブラリを使い、結果を知らせる。"""
+        had = library is not None or bool(team.find_libraries(folder))
+        messages = self._apply_team_dir(folder, library)
+        if messages is None:
+            return
+        if not is_cloud_path(folder):
+            messages.append("※ このフォルダは Google ドライブの中ではないようです。"
+                            "ほかの人と共有するには、Google ドライブの共有フォルダを選んでください。")
+        self._after_db_change((f"部品ライブラリに参加しました(登録 {len(self.db.entries)} 件)。" if had
+                               else "部品ライブラリを新しく作りました。") + NL + NL.join(messages))
+
+    def _pick_library(self, folder: str) -> str | None:
+        """チームの共有フォルダで使う部品ライブラリの名前。いま使っているものがあればそれ。
+        いくつもあれば選んでもらう(やめたら None)。1つもなければ、作るときの名前。"""
+        found = team.find_libraries(folder)
+        if self.settings.db_path and any(_same_file(p, self.settings.db_path) for p in found):
+            return Path(self.settings.db_path).name
+        if len(found) < 2:
+            return found[0].name if found else team.DB_NAME
+        name, ok = QInputDialog.getItem(self, "部品ライブラリ", "このフォルダには部品ライブラリがいくつかあります。"
+                                        + NL + "使うものを選んでください:", [p.name for p in found], 0, False)
+        return name if ok else None
+
     def _after_db_change(self, message: str):
         self.settings.save()
         self._refresh_supplier_choices()
@@ -3157,16 +3192,21 @@ class MainWindow(QMainWindow):
         if message:
             QMessageBox.information(self, "部品ライブラリ", message)
 
-    def _apply_team_dir(self, new_team: str) -> list[str] | None:
+    def _apply_team_dir(self, new_team: str, library: Path | None = None) -> list[str] | None:
         """チームの共有フォルダを使う: 部品DBをそこにし(なければ今の部品DBを写す)、発注先の一覧を共有する。
+        library: 使う部品ライブラリのファイル(なければフォルダの中から探す)。
         知らせる文を返す。使えなければ None。"""
         s = self.settings
         messages: list[str] = []
         try:
-            db_path, copied = team.prepare_team_db(new_team, s.db_path, s.user_id)
+            name = library.name if library is not None else self._pick_library(new_team)
+            if name is None:
+                return None
+            db_path, copied = team.prepare_team_db(new_team, s.db_path, s.user_id, name)
+            db = PartsDB(db_path, s.user_id)  # 読めなければ、設定は変えない
             s.team_dir = new_team
             s.db_path = str(db_path)
-            self.db = PartsDB(db_path, s.user_id)
+            self.db = db
             self._create_db_file()
             messages.append(f"部品ライブラリ: {db_path}"
                             + ("(いままでの部品ライブラリを写しました)" if copied else ""))
@@ -3177,7 +3217,7 @@ class MainWindow(QMainWindow):
             else:
                 team.save_team_suppliers(new_team, s.suppliers)
                 messages.append("発注先の一覧: いまの一覧をチームの一覧にしました")
-        except OSError as ex:
+        except (OSError, ValueError) as ex:
             QMessageBox.warning(self, "部品ライブラリ", f"チームの共有フォルダを使えませんでした。\n{ex}")
             return None
         return messages

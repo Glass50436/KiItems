@@ -1963,6 +1963,62 @@ def test_choose_db_file(tmp_path: Path, monkeypatch):
     assert choose(shared.path) == ["x3"] and shared.path.is_file()
 
 
+def test_join_renamed_library(tmp_path: Path, monkeypatch):
+    """チームの部品ライブラリに参加する: 名前を変えたファイルでも選べる。見落として、別のものを作らない。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+    from bomapp.core import team
+    from bomapp.gui.db_setup_dialog import DbSetupDialog, JOIN, NEW
+    from bomapp.gui.main_window import MainWindow
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])  # noqa: F841  (消えないように持っておく)
+    folder = tmp_path / "共有ドライブ" / "KiItems"
+    folder.mkdir(parents=True)
+    lib = folder / "チーム部品ライブラリ.json"
+    db = PartsDB(lib)
+    db.add(DbEntry(value="10k", id="x1"))
+    db.save()
+    team.save_team_suppliers(folder, ["akizuki", "digikey"])
+    before = lib.read_bytes()
+    pick, warned, told, asked = {}, [], [], []
+    monkeypatch.setattr(DbSetupDialog, "exec", lambda d: None)
+    monkeypatch.setattr(DbSetupDialog, "choice", lambda d: pick["choice"])
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(pick["path"]), ""))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(pick["path"]))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: told.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.Yes)
+
+    def setup(choice, path):
+        w = MainWindow()
+        w.settings.db_path = w.settings.team_dir = ""
+        w.db = PartsDB("", w.settings.user_id)
+        pick.update(choice=choice, path=path)
+        w.setup_db()
+        return w
+    w = setup(JOIN, lib)
+    assert w.db.path == lib and w.db.shared and [e.id for e in w.db.entries] == ["x1"]
+    assert Path(w.settings.team_dir) == folder and "1 件" in told[-1]
+    w = setup(JOIN, folder / "team_settings.json")  # 発注先の一覧を選んだ: 知らせて、変えない
+    assert len(warned) == 1 and not w.db.configured and not w.settings.team_dir
+    w = setup(NEW, folder)                          # 新しく作ろうとしたが、もうある: 参加する
+    assert "チーム部品ライブラリ.json" in asked[-1] and w.db.path == lib
+    assert not (folder / "parts_db.json").exists() and lib.read_bytes() == before
+    empty = tmp_path / "共有ドライブ" / "空"
+    empty.mkdir()
+    w = setup(NEW, empty)
+    assert w.db.path == empty / "parts_db.json" and w.db.exists
+    # 「共有の設定」でフォルダを選んだとき: いくつもあれば選ぶ。やめたら変えない。使っているものがあれば聞かない
+    PartsDB(folder / "parts_db.json").save()
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: ("", False))
+    assert w._apply_team_dir(str(folder)) is None and w.db.path == empty / "parts_db.json"
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: (a[3][1], True))
+    assert w._apply_team_dir(str(folder)) and w.db.path == lib
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: 1 / 0)
+    assert w._apply_team_dir(str(folder)) and w.db.path == lib
+
+
 def test_missing_db_notice(tmp_path: Path, monkeypatch):
     """決めた場所に部品DBがなければ知らせる。場所を決めたときにファイルを作るので、使い始めには出ない。"""
     import os

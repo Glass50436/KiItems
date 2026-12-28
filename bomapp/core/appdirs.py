@@ -49,6 +49,21 @@ _DRIVE_MARKERS = ("マイドライブ", "共有ドライブ", "My Drive", "Share
                   "Other computers", "Google Drive", "GoogleDrive")
 
 
+def cloud_start() -> str:
+    """Google ドライブのフォルダを選ぶときに、最初に開く場所。なければ ""。ドライブの文字は人によって違い、
+    アカウントが2つなら2つある(G: と H: など)ので、共有ドライブのあるほうを先に使う。"""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    drives = [f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ"
+              if ctypes.windll.kernel32.GetDriveTypeW(f"{c}:\\") == 3]  # 3 = 固定(つながらないネットワークは見ない)
+    for name in ("共有ドライブ", "Shared drives", "マイドライブ", "My Drive"):
+        for d in drives:
+            if os.path.isdir(d + name):
+                return d + name
+    return ""
+
+
 def is_cloud_path(path) -> bool:
     """Google ドライブの同期フォルダの中か(そのときは、各自のファイルにだけ書く共有の形にする)。"""
     if not path:
